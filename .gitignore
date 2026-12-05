@@ -1,0 +1,27 @@
+# Binaries
+/bin/
+/apvs
+
+# Local runtime data
+/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Environment and secrets
+.env
+
+# Test and coverage output
+coverage.out
+*.test
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+.opencode
+REVIEW.md
+AGENTS.md
+ARCHITECTURE.md
+TZ.md

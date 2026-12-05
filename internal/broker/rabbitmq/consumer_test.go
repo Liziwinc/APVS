@@ -1,0 +1,195 @@
+package rabbitmq
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+
+	"apvs/internal/domain"
+)
+
+type nackRecord struct {
+	tag     uint64
+	requeue bool
+}
+
+type fakeAcknowledger struct {
+	mu      sync.Mutex
+	acks    []uint64
+	nacks   []nackRecord
+	ackErr  error
+	nackErr error
+}
+
+func (f *fakeAcknowledger) Ack(tag uint64, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ackErr != nil {
+		return f.ackErr
+	}
+	f.acks = append(f.acks, tag)
+	return nil
+}
+
+func (f *fakeAcknowledger) Nack(tag uint64, _ bool, requeue bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nackErr != nil {
+		return f.nackErr
+	}
+	f.nacks = append(f.nacks, nackRecord{tag: tag, requeue: requeue})
+	return nil
+}
+
+func (f *fakeAcknowledger) Reject(uint64, bool) error {
+	return nil
+}
+
+func (f *fakeAcknowledger) ackCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.acks)
+}
+
+func (f *fakeAcknowledger) nackRecords() []nackRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]nackRecord(nil), f.nacks...)
+}
+
+func newTestConsumer(handler ResultHandlerFunc) *Consumer {
+	return NewConsumer(nil, handler, slog.New(slog.NewTextHandler(io.Discard, nil)), ConsumerOptions{
+		Prefetch:   1,
+		RetryDelay: time.Millisecond,
+	})
+}
+
+const validResultJSON = `{"task_id":"0123456789abcdef","status":"done","worker_id":"cpp-worker-1","duration_ms":38,"error":null}`
+
+func TestConsumer_HandleDelivery_AcksAppliedResult(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{}
+	var got domain.Result
+	consumer := newTestConsumer(func(_ context.Context, result domain.Result) error {
+		got = result
+		return nil
+	})
+
+	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 7, Body: []byte(validResultJSON)}
+	if !consumer.handleDelivery(context.Background(), delivery) {
+		t.Fatal("handleDelivery() = false, want true")
+	}
+	if ack.ackCount() != 1 {
+		t.Fatalf("ack count = %d, want 1", ack.ackCount())
+	}
+	if len(ack.nackRecords()) != 0 {
+		t.Fatalf("nack count = %d, want 0", len(ack.nackRecords()))
+	}
+	if got.TaskID != "0123456789abcdef" || got.Status != domain.StatusDone {
+		t.Fatalf("handler got %+v", got)
+	}
+}
+
+func TestConsumer_HandleDelivery_RejectsPoisonWithoutRequeue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "broken json", body: `{"task_id":`},
+		{name: "unknown status", body: `{"task_id":"0123456789abcdef","status":"running","worker_id":"w","duration_ms":1}`},
+		{name: "pending status", body: `{"task_id":"0123456789abcdef","status":"pending","worker_id":"w","duration_ms":1}`},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ack := &fakeAcknowledger{}
+			consumer := newTestConsumer(func(context.Context, domain.Result) error {
+				t.Fatal("handler must not be called for poison messages")
+				return nil
+			})
+
+			delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 3, Body: []byte(tt.body)}
+			if consumer.handleDelivery(context.Background(), delivery) {
+				t.Fatal("handleDelivery() = true, want false")
+			}
+			if ack.ackCount() != 0 {
+				t.Fatalf("ack count = %d, want 0", ack.ackCount())
+			}
+			nacks := ack.nackRecords()
+			if len(nacks) != 1 {
+				t.Fatalf("nack count = %d, want 1", len(nacks))
+			}
+			if nacks[0].requeue {
+				t.Fatal("requeue = true, want false")
+			}
+		})
+	}
+}
+
+func TestConsumer_HandleDelivery_RequeuesTransientError(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{}
+	consumer := newTestConsumer(func(context.Context, domain.Result) error {
+		return errors.New("database is locked")
+	})
+
+	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 5, Body: []byte(validResultJSON)}
+	if consumer.handleDelivery(context.Background(), delivery) {
+		t.Fatal("handleDelivery() = true, want false")
+	}
+	if ack.ackCount() != 0 {
+		t.Fatalf("ack count = %d, want 0", ack.ackCount())
+	}
+	nacks := ack.nackRecords()
+	if len(nacks) != 1 || !nacks[0].requeue {
+		t.Fatalf("nacks = %+v, want one requeue", nacks)
+	}
+}
+
+func TestConsumer_HandleDelivery_DoesNotSettleAfterCancel(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{}
+	consumer := newTestConsumer(func(context.Context, domain.Result) error {
+		return errors.New("database is locked")
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 9, Body: []byte(validResultJSON)}
+	if consumer.handleDelivery(ctx, delivery) {
+		t.Fatal("handleDelivery() = true, want false")
+	}
+	if ack.ackCount() != 0 || len(ack.nackRecords()) != 0 {
+		t.Fatalf("settled after cancel: acks=%d nacks=%d", ack.ackCount(), len(ack.nackRecords()))
+	}
+}
+
+func TestConsumer_HandleDelivery_AckFailureIsNotFatal(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{ackErr: errors.New("channel closed")}
+	consumer := newTestConsumer(func(context.Context, domain.Result) error { return nil })
+
+	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 11, Body: []byte(validResultJSON)}
+	if consumer.handleDelivery(context.Background(), delivery) {
+		t.Fatal("handleDelivery() = true, want false")
+	}
+	if len(ack.nackRecords()) != 0 {
+		t.Fatalf("nack count = %d, want 0", len(ack.nackRecords()))
+	}
+}

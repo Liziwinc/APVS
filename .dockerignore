@@ -1,0 +1,23 @@
+# Git and local tooling
+.git
+.gitignore
+.opencode
+
+# Local build output and runtime data
+bin
+data
+
+# Worker and frontend are built from their own Dockerfiles.
+worker
+frontend
+
+# Secrets and local overrides
+.env
+.env.*
+!.env.example
+
+# Documentation and editor metadata
+*.md
+.DS_Store
+.idea
+.vscode

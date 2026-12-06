@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
-	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -65,8 +64,7 @@ func (f *fakeAcknowledger) nackRecords() []nackRecord {
 
 func newTestConsumer(handler ResultHandlerFunc) *Consumer {
 	return NewConsumer(nil, handler, slog.New(slog.NewTextHandler(io.Discard, nil)), ConsumerOptions{
-		Prefetch:   1,
-		RetryDelay: time.Millisecond,
+		Prefetch: 1,
 	})
 }
 
@@ -83,8 +81,9 @@ func TestConsumer_HandleDelivery_AcksAppliedResult(t *testing.T) {
 	})
 
 	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 7, Body: []byte(validResultJSON)}
-	if !consumer.handleDelivery(context.Background(), delivery) {
-		t.Fatal("handleDelivery() = false, want true")
+	acked, err := consumer.handleDelivery(context.Background(), delivery)
+	if !acked || err != nil {
+		t.Fatalf("handleDelivery() = %v, %v; want true, nil", acked, err)
 	}
 	if ack.ackCount() != 1 {
 		t.Fatalf("ack count = %d, want 1", ack.ackCount())
@@ -121,8 +120,8 @@ func TestConsumer_HandleDelivery_RejectsPoisonWithoutRequeue(t *testing.T) {
 			})
 
 			delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 3, Body: []byte(tt.body)}
-			if consumer.handleDelivery(context.Background(), delivery) {
-				t.Fatal("handleDelivery() = true, want false")
+			if acked, err := consumer.handleDelivery(context.Background(), delivery); acked || err != nil {
+				t.Fatalf("handleDelivery() = %v, %v; want false, nil", acked, err)
 			}
 			if ack.ackCount() != 0 {
 				t.Fatalf("ack count = %d, want 0", ack.ackCount())
@@ -147,8 +146,12 @@ func TestConsumer_HandleDelivery_RequeuesTransientError(t *testing.T) {
 	})
 
 	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 5, Body: []byte(validResultJSON)}
-	if consumer.handleDelivery(context.Background(), delivery) {
-		t.Fatal("handleDelivery() = true, want false")
+	acked, err := consumer.handleDelivery(context.Background(), delivery)
+	if acked {
+		t.Fatal("handleDelivery() acked = true, want false")
+	}
+	if err == nil {
+		t.Fatal("handleDelivery() error = nil, want transient error")
 	}
 	if ack.ackCount() != 0 {
 		t.Fatalf("ack count = %d, want 0", ack.ackCount())
@@ -171,8 +174,8 @@ func TestConsumer_HandleDelivery_DoesNotSettleAfterCancel(t *testing.T) {
 	cancel()
 
 	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 9, Body: []byte(validResultJSON)}
-	if consumer.handleDelivery(ctx, delivery) {
-		t.Fatal("handleDelivery() = true, want false")
+	if acked, err := consumer.handleDelivery(ctx, delivery); acked || err != nil {
+		t.Fatalf("handleDelivery() = %v, %v; want false, nil", acked, err)
 	}
 	if ack.ackCount() != 0 || len(ack.nackRecords()) != 0 {
 		t.Fatalf("settled after cancel: acks=%d nacks=%d", ack.ackCount(), len(ack.nackRecords()))
@@ -186,8 +189,8 @@ func TestConsumer_HandleDelivery_AckFailureIsNotFatal(t *testing.T) {
 	consumer := newTestConsumer(func(context.Context, domain.Result) error { return nil })
 
 	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 11, Body: []byte(validResultJSON)}
-	if consumer.handleDelivery(context.Background(), delivery) {
-		t.Fatal("handleDelivery() = true, want false")
+	if acked, err := consumer.handleDelivery(context.Background(), delivery); acked || err != nil {
+		t.Fatalf("handleDelivery() = %v, %v; want false, nil", acked, err)
 	}
 	if len(ack.nackRecords()) != 0 {
 		t.Fatalf("nack count = %d, want 0", len(ack.nackRecords()))

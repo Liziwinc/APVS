@@ -15,7 +15,6 @@ import (
 
 const (
 	defaultResultPrefetch = 10
-	defaultRetryDelay     = time.Second
 	defaultConsumerTag    = "apvs-api-results"
 	minBackoff            = time.Second
 	maxBackoff            = 30 * time.Second
@@ -28,7 +27,6 @@ type ResultHandlerFunc func(ctx context.Context, result domain.Result) error
 // ConsumerOptions configures the result consumer.
 type ConsumerOptions struct {
 	Prefetch    int
-	RetryDelay  time.Duration
 	ConsumerTag string
 }
 
@@ -38,7 +36,6 @@ type Consumer struct {
 	handler     ResultHandlerFunc
 	logger      *slog.Logger
 	prefetch    int
-	retryDelay  time.Duration
 	consumerTag string
 }
 
@@ -50,9 +47,6 @@ func NewConsumer(connector *Connector, handler ResultHandlerFunc, logger *slog.L
 	if opts.Prefetch <= 0 {
 		opts.Prefetch = defaultResultPrefetch
 	}
-	if opts.RetryDelay <= 0 {
-		opts.RetryDelay = defaultRetryDelay
-	}
 	if opts.ConsumerTag == "" {
 		opts.ConsumerTag = defaultConsumerTag
 	}
@@ -62,7 +56,6 @@ func NewConsumer(connector *Connector, handler ResultHandlerFunc, logger *slog.L
 		handler:     handler,
 		logger:      logger,
 		prefetch:    opts.Prefetch,
-		retryDelay:  opts.RetryDelay,
 		consumerTag: opts.ConsumerTag,
 	}
 }
@@ -141,8 +134,15 @@ func (c *Consumer) runOnce(ctx context.Context) (int, error) {
 			// Leave the delivery unacked: closing the channel requeues it.
 			return handled, nil
 		}
-		if c.handleDelivery(ctx, delivery) {
+		acked, retryErr := c.handleDelivery(ctx, delivery)
+		if acked {
 			handled++
+		}
+		if retryErr != nil {
+			// Close the channel and let Run apply its reconnect backoff. The
+			// unacked delivery (and the rest of the prefetch window) is
+			// requeued instead of blocking the whole loop on time.Sleep.
+			return handled, retryErr
 		}
 	}
 
@@ -152,7 +152,10 @@ func (c *Consumer) runOnce(ctx context.Context) (int, error) {
 	return handled, errors.New("deliveries channel closed")
 }
 
-func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) bool {
+// handleDelivery settles one delivery and reports whether it was acked. A
+// non-nil error means the failure is transient: the delivery was requeued and
+// the caller should stop consuming so Run can back off before reconnecting.
+func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) (bool, error) {
 	result, err := DecodeResult(delivery.Body)
 	if err != nil {
 		c.logger.Warn("discarding invalid result",
@@ -162,35 +165,30 @@ func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) b
 		if nackErr := delivery.Nack(false, false); nackErr != nil {
 			c.logger.Error("nack invalid result failed", "error", nackErr)
 		}
-		return false
+		return false, nil
 	}
 
 	if err := c.handler(ctx, result); err != nil {
 		if ctx.Err() != nil {
-			return false
+			return false, nil
 		}
 		c.logger.Error("apply result failed",
 			"task_id", result.TaskID,
 			"status", result.Status,
 			"error", err,
 		)
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(c.retryDelay):
-		}
 		if nackErr := delivery.Nack(false, true); nackErr != nil {
 			c.logger.Error("requeue result failed", "task_id", result.TaskID, "error", nackErr)
 		}
-		return false
+		return false, fmt.Errorf("apply result %s: %w", result.TaskID, err)
 	}
 
 	if err := delivery.Ack(false); err != nil {
 		// The broker may redeliver; applying a result is idempotent.
 		c.logger.Error("ack result failed", "task_id", result.TaskID, "error", err)
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 func jitter(d time.Duration) time.Duration {

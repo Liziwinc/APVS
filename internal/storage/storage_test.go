@@ -3,7 +3,9 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -103,6 +105,73 @@ func TestStore_SaveInput_PNG(t *testing.T) {
 	if !bytes.Equal(saved, content) {
 		t.Fatal("saved file content differs from input")
 	}
+}
+
+func TestStore_SaveInput_SetsReadablePermissions(t *testing.T) {
+	t.Parallel()
+
+	store := newTestStore(t, 1<<20)
+	path, _, err := store.SaveInput(context.Background(), testTaskID, bytes.NewReader(encodeJPEG(t)))
+	if err != nil {
+		t.Fatalf("SaveInput() error = %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat saved file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("saved file mode = %o, want %o", got, 0o644)
+	}
+}
+
+func TestStore_SaveInput_RejectsTruncatedImage(t *testing.T) {
+	t.Parallel()
+
+	store := newTestStore(t, 1<<20)
+	content := encodeJPEG(t)
+	truncated := content[:len(content)*3/4]
+
+	_, _, err := store.SaveInput(context.Background(), testTaskID, bytes.NewReader(truncated))
+	if !errors.Is(err, ErrUnsupportedImage) {
+		t.Fatalf("SaveInput() error = %v, want ErrUnsupportedImage", err)
+	}
+
+	if _, statErr := os.Stat(filepath.Join(store.inputDir, testTaskID+".jpg")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("truncated input was stored: stat error = %v", statErr)
+	}
+}
+
+func TestStore_SaveInput_RejectsOversizedDimensions(t *testing.T) {
+	t.Parallel()
+
+	store := newTestStore(t, 1<<20)
+
+	_, _, err := store.SaveInput(context.Background(), testTaskID, bytes.NewReader(oversizedPNG(60_000, 60_000)))
+	if !errors.Is(err, ErrUnsupportedImage) {
+		t.Fatalf("SaveInput() error = %v, want ErrUnsupportedImage", err)
+	}
+}
+
+// oversizedPNG builds a valid PNG header without image data so DecodeConfig
+// reports huge dimensions without allocating the decoded image.
+func oversizedPNG(width, height uint32) []byte {
+	header := make([]byte, 4+4+13)
+	copy(header[4:8], "IHDR")
+	binary.BigEndian.PutUint32(header[8:12], width)
+	binary.BigEndian.PutUint32(header[12:16], height)
+	header[16] = 8 // bit depth
+	header[17] = 2 // color type: truecolor
+	// compression, filter, interlace stay zero
+
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	binary.Write(&buf, binary.BigEndian, uint32(13))
+	chunk := make([]byte, 4+13)
+	copy(chunk, header[4:])
+	buf.Write(chunk)
+	binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(chunk))
+	return buf.Bytes()
 }
 
 func TestStore_SaveInput_RejectsUnsupportedFormat(t *testing.T) {

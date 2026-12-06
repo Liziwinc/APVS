@@ -11,6 +11,10 @@ var (
 	ErrUnsupportedImage = errors.New("unsupported image format")
 	// ErrFileTooLarge indicates that a file exceeds the upload limit.
 	ErrFileTooLarge = errors.New("file too large")
+	// ErrBatchTooLarge indicates that the whole upload exceeds the batch limit.
+	ErrBatchTooLarge = errors.New("batch too large")
+	// ErrFilterOrder indicates that files were sent before the filter field.
+	ErrFilterOrder = errors.New("filter must be sent before files")
 	// ErrInvalidUpload indicates a malformed multipart request.
 	ErrInvalidUpload = errors.New("invalid upload")
 	// ErrPublishFailed indicates that at least one task was not queued.

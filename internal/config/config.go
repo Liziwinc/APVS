@@ -19,6 +19,8 @@ const (
 	envDBPath                 = "DB_PATH"
 	envMaxUploadBytes         = "MAX_UPLOAD_BYTES"
 	envMaxFilesPerBatch       = "MAX_FILES_PER_BATCH"
+	envMaxBatchBytes          = "MAX_BATCH_BYTES"
+	envMaxConcurrentUploads   = "MAX_CONCURRENT_UPLOADS"
 	envRabbitMQURL            = "RABBITMQ_URL"
 	envRabbitMQResultPrefetch = "RABBITMQ_RESULT_PREFETCH"
 	envCORSAllowedOrigins     = "CORS_ALLOWED_ORIGINS"
@@ -29,6 +31,10 @@ const (
 	defaultDataDir                = "./data"
 	defaultMaxUploadBytes         = int64(20 << 20)
 	defaultMaxFilesPerBatch       = 200
+	defaultMaxBatchBytes          = int64(2 << 30)
+	defaultMaxConcurrentUploads   = 2
+	maxBatchBytesCeiling          = int64(8 << 30)
+	maxConcurrentUploadsCeiling   = 16
 	defaultRabbitMQURL            = "amqp://guest:guest@localhost:5672/"
 	defaultRabbitMQResultPrefetch = 10
 	defaultCORSAllowedOrigin      = "http://localhost:3000"
@@ -43,6 +49,8 @@ type Config struct {
 	DBPath                 string
 	MaxUploadBytes         int64
 	MaxFilesPerBatch       int
+	MaxBatchBytes          int64
+	MaxConcurrentUploads   int
 	RabbitMQURL            string
 	RabbitMQResultPrefetch int
 	CORSAllowedOrigins     []string
@@ -59,6 +67,8 @@ func Load() (Config, error) {
 		DBPath:                 filepath.Clean(envOrDefault(envDBPath, filepath.Join(dataDir, "db.sqlite"))),
 		MaxUploadBytes:         defaultMaxUploadBytes,
 		MaxFilesPerBatch:       defaultMaxFilesPerBatch,
+		MaxBatchBytes:          defaultMaxBatchBytes,
+		MaxConcurrentUploads:   defaultMaxConcurrentUploads,
 		RabbitMQURL:            envOrDefault(envRabbitMQURL, defaultRabbitMQURL),
 		RabbitMQResultPrefetch: defaultRabbitMQResultPrefetch,
 		CORSAllowedOrigins:     parseOrigins(envOrDefault(envCORSAllowedOrigins, defaultCORSAllowedOrigin)),
@@ -92,6 +102,36 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.MaxFilesPerBatch = maxFilesPerBatch
+
+	maxBatchBytes, err := positiveInt64FromEnv(envMaxBatchBytes, defaultMaxBatchBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	if maxBatchBytes < cfg.MaxUploadBytes {
+		return Config{}, fmt.Errorf(
+			"%s must be at least %s (%d bytes), got %d",
+			envMaxBatchBytes, envMaxUploadBytes, cfg.MaxUploadBytes, maxBatchBytes,
+		)
+	}
+	if maxBatchBytes > maxBatchBytesCeiling {
+		return Config{}, fmt.Errorf(
+			"%s must not exceed %d bytes, got %d",
+			envMaxBatchBytes, maxBatchBytesCeiling, maxBatchBytes,
+		)
+	}
+	cfg.MaxBatchBytes = maxBatchBytes
+
+	concurrency, err := positiveIntFromEnv(envMaxConcurrentUploads, defaultMaxConcurrentUploads)
+	if err != nil {
+		return Config{}, err
+	}
+	if concurrency > maxConcurrentUploadsCeiling {
+		return Config{}, fmt.Errorf(
+			"%s must not exceed %d, got %d",
+			envMaxConcurrentUploads, maxConcurrentUploadsCeiling, concurrency,
+		)
+	}
+	cfg.MaxConcurrentUploads = concurrency
 
 	prefetch, err := positiveIntFromEnv(envRabbitMQResultPrefetch, defaultRabbitMQResultPrefetch)
 	if err != nil {
@@ -179,7 +219,9 @@ func parseOrigins(raw string) []string {
 func validateAMQPURL(raw string) error {
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", envRabbitMQURL, err)
+		// url.Parse errors embed the original string, including the password.
+		// Do not wrap it into configuration errors that are logged at startup.
+		return fmt.Errorf("%s is not a valid URL", envRabbitMQURL)
 	}
 	switch parsed.Scheme {
 	case "amqp", "amqps":

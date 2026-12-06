@@ -104,20 +104,50 @@ func (c *Connector) Close() error {
 
 func (c *Connector) connection(ctx context.Context) (*amqp.Connection, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if c.closed {
+		c.mu.Unlock()
 		return nil, ErrClosed
 	}
 	if c.conn != nil && !c.conn.IsClosed() {
-		return c.conn, nil
+		conn := c.conn
+		c.mu.Unlock()
+		return conn, nil
 	}
 	if c.conn != nil {
 		// The previous connection is already broken; closing it is best effort.
 		_ = c.conn.Close()
 		c.conn = nil
 	}
+	c.mu.Unlock()
 
+	// Dialing is network I/O and may take seconds. Do it without the mutex so
+	// publishers and the consumer can still observe the connector state.
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		_ = conn.Close()
+		return nil, ErrClosed
+	}
+	// Another goroutine may have connected while this one was dialing.
+	if c.conn != nil && !c.conn.IsClosed() {
+		_ = conn.Close()
+		return c.conn, nil
+	}
+	c.conn = conn
+	return conn, nil
+}
+
+func (c *Connector) dial(ctx context.Context) (*amqp.Connection, error) {
 	config := amqp.Config{
 		Heartbeat: heartbeatInterval,
 		Dial: func(network, addr string) (net.Conn, error) {
@@ -140,12 +170,6 @@ func (c *Connector) connection(ctx context.Context) (*amqp.Connection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dial rabbitmq: %w", err)
 	}
-	if ctx.Err() != nil {
-		_ = conn.Close()
-		return nil, ctx.Err()
-	}
-
-	c.conn = conn
 	return conn, nil
 }
 

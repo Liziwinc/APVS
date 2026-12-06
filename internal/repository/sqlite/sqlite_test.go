@@ -49,6 +49,30 @@ func TestMigrate_Idempotent(t *testing.T) {
 	}
 }
 
+func TestMigrate_RecordsAppliedVersion(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db := newTestDB(t)
+
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("first Migrate() error = %v", err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate() error = %v", err)
+	}
+
+	var count int
+	if err := db.conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '001_init.sql'`,
+	).Scan(&count); err != nil {
+		t.Fatalf("count schema_migrations: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("schema_migrations rows for 001_init.sql = %d, want 1", count)
+	}
+}
+
 func TestOpen_RejectsEmptyPath(t *testing.T) {
 	t.Parallel()
 

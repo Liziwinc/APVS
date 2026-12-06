@@ -166,7 +166,6 @@ func TestIntegration_TaskAndResultRoundTrip(t *testing.T) {
 		return nil
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)), ConsumerOptions{
 		Prefetch:    5,
-		RetryDelay:  100 * time.Millisecond,
 		ConsumerTag: "integration-" + taskID,
 	})
 

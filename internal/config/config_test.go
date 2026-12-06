@@ -3,6 +3,7 @@ package config
 import (
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,6 +18,8 @@ func clearEnv(t *testing.T) {
 		envDBPath,
 		envMaxUploadBytes,
 		envMaxFilesPerBatch,
+		envMaxBatchBytes,
+		envMaxConcurrentUploads,
 		envRabbitMQURL,
 		envRabbitMQResultPrefetch,
 		envCORSAllowedOrigins,
@@ -54,6 +57,12 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.MaxFilesPerBatch != defaultMaxFilesPerBatch {
 		t.Fatalf("MaxFilesPerBatch = %d, want %d", cfg.MaxFilesPerBatch, defaultMaxFilesPerBatch)
 	}
+	if cfg.MaxBatchBytes != defaultMaxBatchBytes {
+		t.Fatalf("MaxBatchBytes = %d, want %d", cfg.MaxBatchBytes, defaultMaxBatchBytes)
+	}
+	if cfg.MaxConcurrentUploads != defaultMaxConcurrentUploads {
+		t.Fatalf("MaxConcurrentUploads = %d, want %d", cfg.MaxConcurrentUploads, defaultMaxConcurrentUploads)
+	}
 	if cfg.RabbitMQURL != defaultRabbitMQURL {
 		t.Fatalf("RabbitMQURL = %q, want %q", cfg.RabbitMQURL, defaultRabbitMQURL)
 	}
@@ -74,6 +83,8 @@ func TestLoad_CustomValues(t *testing.T) {
 	t.Setenv(envDBPath, "custom-db/app.sqlite")
 	t.Setenv(envMaxUploadBytes, "1024")
 	t.Setenv(envMaxFilesPerBatch, "7")
+	t.Setenv(envMaxBatchBytes, "1048576")
+	t.Setenv(envMaxConcurrentUploads, "4")
 	t.Setenv(envRabbitMQURL, "amqp://user:pass@rabbitmq:5672/vhost")
 	t.Setenv(envRabbitMQResultPrefetch, "20")
 	t.Setenv(envCORSAllowedOrigins, "https://app.example.com, http://localhost:3000")
@@ -103,6 +114,12 @@ func TestLoad_CustomValues(t *testing.T) {
 	}
 	if cfg.MaxFilesPerBatch != 7 {
 		t.Fatalf("MaxFilesPerBatch = %d, want %d", cfg.MaxFilesPerBatch, 7)
+	}
+	if cfg.MaxBatchBytes != 1048576 {
+		t.Fatalf("MaxBatchBytes = %d, want %d", cfg.MaxBatchBytes, 1048576)
+	}
+	if cfg.MaxConcurrentUploads != 4 {
+		t.Fatalf("MaxConcurrentUploads = %d, want %d", cfg.MaxConcurrentUploads, 4)
 	}
 	if cfg.RabbitMQURL != "amqp://user:pass@rabbitmq:5672/vhost" {
 		t.Fatalf("RabbitMQURL = %q, want %q", cfg.RabbitMQURL, "amqp://user:pass@rabbitmq:5672/vhost")
@@ -138,13 +155,15 @@ func TestLoad_DerivesDBPathFromDataDir(t *testing.T) {
 
 func TestLoad_InvalidValues(t *testing.T) {
 	tests := []struct {
-		name             string
-		logLevel         string
-		shutdownTimeout  string
-		maxUploadBytes   string
-		maxFilesPerBatch string
-		rabbitMQURL      string
-		resultPrefetch   string
+		name                 string
+		logLevel             string
+		shutdownTimeout      string
+		maxUploadBytes       string
+		maxFilesPerBatch     string
+		maxBatchBytes        string
+		maxConcurrentUploads string
+		rabbitMQURL          string
+		resultPrefetch       string
 	}{
 		{name: "unsupported log level", logLevel: "verbose"},
 		{name: "invalid shutdown duration", logLevel: "info", shutdownTimeout: "soon"},
@@ -153,6 +172,13 @@ func TestLoad_InvalidValues(t *testing.T) {
 		{name: "non-positive max upload bytes", logLevel: "info", maxUploadBytes: "0"},
 		{name: "invalid max files", logLevel: "info", maxFilesPerBatch: "1.5"},
 		{name: "non-positive max files", logLevel: "info", maxFilesPerBatch: "-1"},
+		{name: "invalid max batch bytes", logLevel: "info", maxBatchBytes: "abc"},
+		{name: "non-positive max batch bytes", logLevel: "info", maxBatchBytes: "0"},
+		{name: "max batch smaller than a file", logLevel: "info", maxUploadBytes: "1048576", maxBatchBytes: "1024"},
+		{name: "max batch above ceiling", logLevel: "info", maxBatchBytes: "17179869184"},
+		{name: "invalid concurrency", logLevel: "info", maxConcurrentUploads: "many"},
+		{name: "non-positive concurrency", logLevel: "info", maxConcurrentUploads: "0"},
+		{name: "concurrency above ceiling", logLevel: "info", maxConcurrentUploads: "100"},
 		{name: "invalid result prefetch", logLevel: "info", resultPrefetch: "many"},
 		{name: "non-positive result prefetch", logLevel: "info", resultPrefetch: "0"},
 		{name: "unsupported amqp scheme", logLevel: "info", rabbitMQURL: "http://rabbitmq:5672/"},
@@ -167,6 +193,8 @@ func TestLoad_InvalidValues(t *testing.T) {
 			t.Setenv(envShutdownTimeout, tt.shutdownTimeout)
 			t.Setenv(envMaxUploadBytes, tt.maxUploadBytes)
 			t.Setenv(envMaxFilesPerBatch, tt.maxFilesPerBatch)
+			t.Setenv(envMaxBatchBytes, tt.maxBatchBytes)
+			t.Setenv(envMaxConcurrentUploads, tt.maxConcurrentUploads)
 			t.Setenv(envRabbitMQURL, tt.rabbitMQURL)
 			t.Setenv(envRabbitMQResultPrefetch, tt.resultPrefetch)
 
@@ -174,6 +202,19 @@ func TestLoad_InvalidValues(t *testing.T) {
 				t.Fatal("Load() error = nil, want error")
 			}
 		})
+	}
+}
+
+func TestLoad_AMQPURLParseErrorDoesNotLeakPassword(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(envRabbitMQURL, "amqp://user:supersecret@rabbitmq:notaport/")
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() error = nil, want error")
+	}
+	if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("Load() error leaks the password: %v", err)
 	}
 }
 

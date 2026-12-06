@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,51 @@ type fakeUploader struct {
 
 func (f *fakeUploader) Upload(context.Context, *multipart.Reader) (service.BatchResult, error) {
 	return f.result, f.err
+}
+
+func TestUpload_PublishFailureIncludesBatchID(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Dependencies{
+		Logger: discardLogger(),
+		Uploader: &fakeUploader{
+			result: service.BatchResult{BatchID: "b-partial", Count: 3},
+			err:    service.ErrPublishFailed,
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, newUploadRequest(t))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	var body errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.BatchID != "b-partial" {
+		t.Fatalf("batch_id = %q, want %q", body.BatchID, "b-partial")
+	}
+}
+
+func TestUpload_RejectsWhenCapacityExhausted(t *testing.T) {
+	t.Parallel()
+
+	api := &API{
+		logger:    discardLogger(),
+		uploader:  &fakeUploader{},
+		uploadSem: make(chan struct{}, 1),
+	}
+	api.uploadSem <- struct{}{}
+
+	rec := httptest.NewRecorder()
+	api.upload(rec, newUploadRequest(t))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
 }
 
 func newUploadRequest(t *testing.T) *http.Request {
@@ -93,6 +139,8 @@ func TestUpload_ErrorMapping(t *testing.T) {
 		{name: "invalid upload", err: service.ErrInvalidUpload, wantStatus: http.StatusBadRequest},
 		{name: "too many files", err: service.ErrTooManyFiles, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "file too large", err: service.ErrFileTooLarge, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "batch too large", err: service.ErrBatchTooLarge, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "filter after files", err: service.ErrFilterOrder, wantStatus: http.StatusBadRequest},
 		{name: "body too large", err: &http.MaxBytesError{Limit: 1}, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "publish failed", err: service.ErrPublishFailed, wantStatus: http.StatusServiceUnavailable},
 		{name: "internal", err: errors.New("boom"), wantStatus: http.StatusInternalServerError},
@@ -186,6 +234,16 @@ func TestUpload_MaxUploadBody(t *testing.T) {
 			name:      "configured",
 			api:       &API{maxUploadBytes: 100, maxFilesPerBatch: 2},
 			wantLimit: (100+multipartOverhead)*2 + multipartOverhead,
+		},
+		{
+			name:      "batch limit wins",
+			api:       &API{maxUploadBytes: 100, maxFilesPerBatch: 2, maxBatchBytes: 500},
+			wantLimit: 500 + multipartOverhead,
+		},
+		{
+			name:      "overflow falls back to default",
+			api:       &API{maxUploadBytes: math.MaxInt64, maxFilesPerBatch: 2},
+			wantLimit: defaultMaxUploadBody,
 		},
 		{
 			name:      "defaults when unset",

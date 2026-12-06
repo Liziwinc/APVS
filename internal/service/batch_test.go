@@ -130,7 +130,7 @@ func newMultipartReader(t *testing.T, before, after [][2]string, files []testFil
 func newTestBatchService(t *testing.T, store BatchStore, files UploadStorage, publisher TaskPublisher, maxFiles int) *BatchService {
 	t.Helper()
 
-	svc, err := NewBatchService(store, files, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)), maxFiles)
+	svc, err := NewBatchService(store, files, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)), maxFiles, 1<<30)
 	if err != nil {
 		t.Fatalf("NewBatchService() error = %v", err)
 	}
@@ -208,26 +208,27 @@ func TestBatchService_Upload_Success(t *testing.T) {
 	}
 }
 
-func TestBatchService_Upload_FilterAfterFiles(t *testing.T) {
+func TestBatchService_Upload_RejectsFilesBeforeFilter(t *testing.T) {
 	t.Parallel()
 
 	store := &fakeBatchStore{}
-	svc := newTestBatchService(t, store, &fakeUploadStorage{}, &fakePublisher{}, 10)
+	files := &fakeUploadStorage{}
+	svc := newTestBatchService(t, store, files, &fakePublisher{}, 10)
 
 	reader := newMultipartReader(t, nil,
 		[][2]string{{"filter", "blur"}},
 		[]testFile{{name: "cat.jpg", content: "one"}},
 	)
 
-	result, err := svc.Upload(context.Background(), reader)
-	if err != nil {
-		t.Fatalf("Upload() error = %v", err)
+	_, err := svc.Upload(context.Background(), reader)
+	if !errors.Is(err, ErrFilterOrder) {
+		t.Fatalf("Upload() error = %v, want ErrFilterOrder", err)
 	}
-	if result.Count != 1 {
-		t.Fatalf("Count = %d, want 1", result.Count)
+	if len(store.created) != 0 {
+		t.Fatalf("created tasks = %d, want 0", len(store.created))
 	}
-	if store.created[0].Filter != domain.FilterBlur {
-		t.Fatalf("Filter = %q, want %q", store.created[0].Filter, domain.FilterBlur)
+	if files.calls != 0 {
+		t.Fatalf("SaveInput() calls = %d, want 0", files.calls)
 	}
 }
 
@@ -294,8 +295,8 @@ func TestBatchService_Upload_InvalidFilterRollsBack(t *testing.T) {
 	if !errors.Is(err, domain.ErrInvalidFilter) {
 		t.Fatalf("Upload() error = %v, want domain.ErrInvalidFilter", err)
 	}
-	if len(files.removed) != 1 {
-		t.Fatalf("removed = %d, want 1", len(files.removed))
+	if len(files.removed) != 0 {
+		t.Fatalf("removed = %d, want 0 (filter rejected before files)", len(files.removed))
 	}
 	if len(store.created) != 0 {
 		t.Fatalf("created tasks = %d, want 0", len(store.created))
@@ -475,12 +476,66 @@ func TestBatchService_Upload_IgnoresUnknownFields(t *testing.T) {
 	}
 }
 
+func TestBatchService_Upload_RejectsOversizedBatch(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeBatchStore{}
+	files := &fakeUploadStorage{}
+	svc, err := NewBatchService(store, files, &fakePublisher{}, nil, 10, 10)
+	if err != nil {
+		t.Fatalf("NewBatchService() error = %v", err)
+	}
+	seq := 0
+	svc.newTaskID = func() (string, error) {
+		seq++
+		return fmt.Sprintf("%016x", seq), nil
+	}
+	svc.newBatchID = func() (string, error) { return "b-test", nil }
+
+	reader := newMultipartReader(t,
+		[][2]string{{"filter", "grayscale"}},
+		nil,
+		[]testFile{
+			{name: "a.jpg", content: "0123456789"},
+			{name: "b.jpg", content: "0123456789"},
+		},
+	)
+
+	_, err = svc.Upload(context.Background(), reader)
+	if !errors.Is(err, ErrBatchTooLarge) {
+		t.Fatalf("Upload() error = %v, want ErrBatchTooLarge", err)
+	}
+	if len(files.removed) != 2 {
+		t.Fatalf("removed = %d, want 2", len(files.removed))
+	}
+	if len(store.created) != 0 {
+		t.Fatalf("created tasks = %d, want 0", len(store.created))
+	}
+}
+
 func TestNewBatchService_RejectsInvalidMaxFiles(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewBatchService(&fakeBatchStore{}, &fakeUploadStorage{}, &fakePublisher{}, nil, 0)
-	if err == nil {
-		t.Fatal("NewBatchService() error = nil, want error")
+	tests := []struct {
+		name          string
+		maxFiles      int
+		maxBatchBytes int64
+	}{
+		{name: "zero files", maxFiles: 0, maxBatchBytes: 1 << 20},
+		{name: "negative files", maxFiles: -1, maxBatchBytes: 1 << 20},
+		{name: "zero batch bytes", maxFiles: 1, maxBatchBytes: 0},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := NewBatchService(&fakeBatchStore{}, &fakeUploadStorage{}, &fakePublisher{}, nil, tt.maxFiles, tt.maxBatchBytes)
+			if err == nil {
+				t.Fatal("NewBatchService() error = nil, want error")
+			}
+		})
 	}
 }
 

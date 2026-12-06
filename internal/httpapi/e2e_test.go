@@ -70,7 +70,7 @@ func TestEndToEnd_UploadListAndImages(t *testing.T) {
 	repo := sqlite.NewTaskRepository(db)
 	publisher := &recordingPublisher{}
 
-	batchService, err := service.NewBatchService(repo, store, publisher, discardLogger(), 10)
+	batchService, err := service.NewBatchService(repo, store, publisher, discardLogger(), 10, 1<<20)
 	if err != nil {
 		t.Fatalf("NewBatchService() error = %v", err)
 	}
@@ -90,15 +90,15 @@ func TestEndToEnd_UploadListAndImages(t *testing.T) {
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("filter", "grayscale"); err != nil {
+		t.Fatalf("WriteField() error = %v", err)
+	}
 	part, err := writer.CreateFormFile("files", "cat.jpg")
 	if err != nil {
 		t.Fatalf("CreateFormFile() error = %v", err)
 	}
 	if _, err := part.Write(jpegBytes); err != nil {
 		t.Fatalf("write file part: %v", err)
-	}
-	if err := writer.WriteField("filter", "grayscale"); err != nil {
-		t.Fatalf("WriteField() error = %v", err)
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -70,7 +71,16 @@ func (db *DB) PingContext(ctx context.Context) error {
 	return db.conn.PingContext(ctx)
 }
 
-// Migrate applies embedded SQL migrations in lexical order.
+const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    TEXT PRIMARY KEY,
+	applied_at TEXT NOT NULL
+)`
+
+// Migrate applies each embedded SQL migration exactly once in lexical order.
+//
+// Every migration and its version row share one transaction, so a failed
+// migration is never recorded as applied. This makes future non-idempotent
+// statements (for example ALTER TABLE) safe to add.
 func (db *DB) Migrate(ctx context.Context) error {
 	entries, err := migrations.FS.ReadDir(".")
 	if err != nil {
@@ -81,8 +91,20 @@ func (db *DB) Migrate(ctx context.Context) error {
 		return entries[i].Name() < entries[j].Name()
 	})
 
+	if _, err := db.conn.ExecContext(ctx, createMigrationsTable); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+
+		applied, err := db.migrationApplied(ctx, entry.Name())
+		if err != nil {
+			return err
+		}
+		if applied {
 			continue
 		}
 
@@ -90,10 +112,42 @@ func (db *DB) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
 		}
-		if _, err := db.conn.ExecContext(ctx, string(body)); err != nil {
-			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
+		if err := db.applyMigration(ctx, entry.Name(), string(body)); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func (db *DB) migrationApplied(ctx context.Context, version string) (bool, error) {
+	var count int
+	if err := db.conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version,
+	).Scan(&count); err != nil {
+		return false, fmt.Errorf("check migration %s: %w", version, err)
+	}
+	return count > 0, nil
+}
+
+func (db *DB) applyMigration(ctx context.Context, version, body string) error {
+	tx, err := db.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", version, err)
+	}
+	if _, err := tx.ExecContext(ctx, body); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("apply migration %s: %w", version, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		version, time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("record migration %s: %w", version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", version, err)
+	}
 	return nil
 }

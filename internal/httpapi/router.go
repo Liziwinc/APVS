@@ -27,14 +27,16 @@ type ImageResolver interface {
 
 // Dependencies contains the collaborators required by the HTTP API.
 type Dependencies struct {
-	Logger             *slog.Logger
-	DB                 Pinger
-	Uploader           BatchUploader
-	Tasks              TaskLister
-	Images             ImageResolver
-	CORSAllowedOrigins []string
-	MaxUploadBytes     int64
-	MaxFilesPerBatch   int
+	Logger               *slog.Logger
+	DB                   Pinger
+	Uploader             BatchUploader
+	Tasks                TaskLister
+	Images               ImageResolver
+	CORSAllowedOrigins   []string
+	MaxUploadBytes       int64
+	MaxFilesPerBatch     int
+	MaxBatchBytes        int64
+	MaxConcurrentUploads int
 }
 
 // API owns HTTP handlers and their dependencies.
@@ -46,6 +48,8 @@ type API struct {
 	images           ImageResolver
 	maxUploadBytes   int64
 	maxFilesPerBatch int
+	maxBatchBytes    int64
+	uploadSem        chan struct{}
 }
 
 // NewRouter builds the HTTP handler with middleware.
@@ -63,6 +67,10 @@ func NewRouter(deps Dependencies) http.Handler {
 		images:           deps.Images,
 		maxUploadBytes:   deps.MaxUploadBytes,
 		maxFilesPerBatch: deps.MaxFilesPerBatch,
+		maxBatchBytes:    deps.MaxBatchBytes,
+	}
+	if deps.MaxConcurrentUploads > 0 {
+		api.uploadSem = make(chan struct{}, deps.MaxConcurrentUploads)
 	}
 
 	mux := http.NewServeMux()

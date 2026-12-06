@@ -54,11 +54,12 @@ type BatchResult struct {
 // BatchService handles an upload batch: saving files, persisting tasks and
 // publishing them to the queue.
 type BatchService struct {
-	store     BatchStore
-	storage   UploadStorage
-	publisher TaskPublisher
-	logger    *slog.Logger
-	maxFiles  int
+	store         BatchStore
+	storage       UploadStorage
+	publisher     TaskPublisher
+	logger        *slog.Logger
+	maxFiles      int
+	maxBatchBytes int64
 
 	now        func() time.Time
 	newTaskID  func() (string, error)
@@ -78,6 +79,7 @@ func NewBatchService(
 	publisher TaskPublisher,
 	logger *slog.Logger,
 	maxFilesPerBatch int,
+	maxBatchBytes int64,
 ) (*BatchService, error) {
 	if store == nil {
 		return nil, errors.New("batch store is nil")
@@ -91,19 +93,23 @@ func NewBatchService(
 	if maxFilesPerBatch <= 0 {
 		return nil, fmt.Errorf("max files per batch must be positive, got %d", maxFilesPerBatch)
 	}
+	if maxBatchBytes <= 0 {
+		return nil, fmt.Errorf("max batch bytes must be positive, got %d", maxBatchBytes)
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return &BatchService{
-		store:      store,
-		storage:    files,
-		publisher:  publisher,
-		logger:     logger,
-		maxFiles:   maxFilesPerBatch,
-		now:        func() time.Time { return time.Now().UTC() },
-		newTaskID:  generateTaskID,
-		newBatchID: generateBatchID,
+		store:         store,
+		storage:       files,
+		publisher:     publisher,
+		logger:        logger,
+		maxFiles:      maxFilesPerBatch,
+		maxBatchBytes: maxBatchBytes,
+		now:           func() time.Time { return time.Now().UTC() },
+		newTaskID:     generateTaskID,
+		newBatchID:    generateBatchID,
 	}, nil
 }
 
@@ -117,8 +123,10 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 	}
 
 	var (
-		filterRaw string
-		files     []uploadedFile
+		filter     domain.Filter
+		filterSeen bool
+		totalBytes int64
+		files      []uploadedFile
 	)
 
 	for {
@@ -138,9 +146,24 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 				s.rollback(files)
 				return BatchResult{}, fmt.Errorf("%w: read filter field: %w", ErrInvalidUpload, err)
 			}
-			filterRaw = string(value)
+			parsed, err := domain.ParseFilter(string(value))
+			if err != nil {
+				s.rollback(files)
+				return BatchResult{}, err
+			}
+			filter = parsed
+			filterSeen = true
 
 		case "files":
+			// Validating the filter before touching the disk avoids writing a
+			// whole invalid batch only to delete it afterwards.
+			if !filterSeen {
+				if err := part.Close(); err != nil {
+					s.logger.Warn("close multipart part", "error", err)
+				}
+				s.rollback(files)
+				return BatchResult{}, ErrFilterOrder
+			}
 			if len(files) >= s.maxFiles {
 				if err := part.Close(); err != nil {
 					s.logger.Warn("close multipart part", "error", err)
@@ -149,12 +172,17 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 				return BatchResult{}, fmt.Errorf("%w: limit %d", ErrTooManyFiles, s.maxFiles)
 			}
 
-			file, err := s.savePart(ctx, part)
+			file, size, err := s.savePart(ctx, part)
 			if err != nil {
 				s.rollback(files)
 				return BatchResult{}, err
 			}
+			totalBytes += size
 			files = append(files, file)
+			if totalBytes > s.maxBatchBytes {
+				s.rollback(files)
+				return BatchResult{}, fmt.Errorf("%w: limit %d bytes", ErrBatchTooLarge, s.maxBatchBytes)
+			}
 
 		default:
 			// Unknown fields are ignored; NextPart discards unread data.
@@ -163,12 +191,6 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 
 	if len(files) == 0 {
 		return BatchResult{}, ErrNoFiles
-	}
-
-	filter, err := domain.ParseFilter(filterRaw)
-	if err != nil {
-		s.rollback(files)
-		return BatchResult{}, err
 	}
 
 	batchID, err := s.newBatchID()
@@ -214,22 +236,23 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 	return BatchResult{BatchID: batchID, Count: len(tasks)}, nil
 }
 
-func (s *BatchService) savePart(ctx context.Context, part *multipart.Part) (uploadedFile, error) {
+func (s *BatchService) savePart(ctx context.Context, part *multipart.Part) (uploadedFile, int64, error) {
 	taskID, err := s.newTaskID()
 	if err != nil {
-		return uploadedFile{}, fmt.Errorf("generate task id: %w", err)
+		return uploadedFile{}, 0, fmt.Errorf("generate task id: %w", err)
 	}
 
-	path, _, err := s.storage.SaveInput(ctx, taskID, part)
+	counter := &countingReader{reader: part}
+	path, _, err := s.storage.SaveInput(ctx, taskID, counter)
 	if err != nil {
 		filename := sanitizeFilename(part.FileName())
 		switch {
 		case errors.Is(err, storage.ErrUnsupportedImage):
-			return uploadedFile{}, fmt.Errorf("%w: %s", ErrUnsupportedImage, filename)
+			return uploadedFile{}, 0, fmt.Errorf("%w: %s", ErrUnsupportedImage, filename)
 		case errors.Is(err, storage.ErrFileTooLarge):
-			return uploadedFile{}, fmt.Errorf("%w: %s", ErrFileTooLarge, filename)
+			return uploadedFile{}, 0, fmt.Errorf("%w: %s", ErrFileTooLarge, filename)
 		default:
-			return uploadedFile{}, fmt.Errorf("save input %s: %w", filename, err)
+			return uploadedFile{}, 0, fmt.Errorf("save input %s: %w", filename, err)
 		}
 	}
 
@@ -237,7 +260,18 @@ func (s *BatchService) savePart(ctx context.Context, part *multipart.Part) (uplo
 		taskID:    taskID,
 		filename:  sanitizeFilename(part.FileName()),
 		inputPath: path,
-	}, nil
+	}, counter.n, nil
+}
+
+type countingReader struct {
+	reader io.Reader
+	n      int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.n += int64(n)
+	return n, err
 }
 
 func (s *BatchService) publish(ctx context.Context, tasks []domain.Task, files []uploadedFile) int {

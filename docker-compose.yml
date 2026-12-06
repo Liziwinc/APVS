@@ -4,8 +4,10 @@ services:
     hostname: rabbitmq
     restart: unless-stopped
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      # Bind to loopback only: guest/guest must not be reachable from the
+      # course network.
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./deploy/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
@@ -47,6 +49,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-20971520}
       MAX_FILES_PER_BATCH: ${MAX_FILES_PER_BATCH:-200}
+      MAX_BATCH_BYTES: ${MAX_BATCH_BYTES:-2147483648}
+      MAX_CONCURRENT_UPLOADS: ${MAX_CONCURRENT_UPLOADS:-2}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
     volumes:
       - data:/data

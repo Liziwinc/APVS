@@ -34,6 +34,10 @@ const (
 	FormatPNG  Format = "png"
 )
 
+// maxImagePixels bounds decoded image dimensions to reject decompression
+// bombs before the full decoder allocates memory for them.
+const maxImagePixels = int64(50_000_000)
+
 // Extension returns the file extension for the format.
 func (f Format) Extension() string {
 	return string(f)
@@ -110,6 +114,25 @@ func (s *Store) SaveInput(ctx context.Context, taskID string, reader io.Reader) 
 		_ = tmp.Close()
 		return "", "", fmt.Errorf("%w: limit %d bytes", ErrFileTooLarge, s.maxUploadBytes)
 	}
+
+	// CreateTemp uses 0600. Workers run in another container, so the input
+	// file must stay readable after rename.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("set input file permissions: %w", err)
+	}
+
+	// DecodeConfig only reads the header. A truncated file with a valid header
+	// would otherwise reach a worker and fail there, after the task is queued.
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("rewind input file: %w", err)
+	}
+	if _, _, err := image.Decode(tmp); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("%w: decode: %v", ErrUnsupportedImage, err)
+	}
+
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return "", "", fmt.Errorf("sync input file: %w", err)
@@ -192,6 +215,12 @@ func detectFormat(reader io.Reader) (Format, io.Reader, error) {
 	}
 	if imageConfig.Width <= 0 || imageConfig.Height <= 0 {
 		return "", nil, fmt.Errorf("%w: invalid dimensions %dx%d", ErrUnsupportedImage, imageConfig.Width, imageConfig.Height)
+	}
+	if pixels := int64(imageConfig.Width) * int64(imageConfig.Height); pixels > maxImagePixels {
+		return "", nil, fmt.Errorf(
+			"%w: %dx%d exceeds %d pixels",
+			ErrUnsupportedImage, imageConfig.Width, imageConfig.Height, maxImagePixels,
+		)
 	}
 
 	switch format {

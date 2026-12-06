@@ -41,6 +41,8 @@ func run() error {
 		"db_path", cfg.DBPath,
 		"max_upload_bytes", cfg.MaxUploadBytes,
 		"max_files_per_batch", cfg.MaxFilesPerBatch,
+		"max_batch_bytes", cfg.MaxBatchBytes,
+		"max_concurrent_uploads", cfg.MaxConcurrentUploads,
 		"rabbitmq_result_prefetch", cfg.RabbitMQResultPrefetch,
 	)
 
@@ -94,7 +96,7 @@ func run() error {
 		}
 	}()
 
-	batchService, err := service.NewBatchService(tasks, store, publisher, logger, cfg.MaxFilesPerBatch)
+	batchService, err := service.NewBatchService(tasks, store, publisher, logger, cfg.MaxFilesPerBatch, cfg.MaxBatchBytes)
 	if err != nil {
 		return fmt.Errorf("init batch service: %w", err)
 	}
@@ -118,14 +120,16 @@ func run() error {
 	}()
 
 	handler := httpapi.NewRouter(httpapi.Dependencies{
-		Logger:             logger,
-		DB:                 db,
-		Uploader:           batchService,
-		Tasks:              taskService,
-		Images:             taskService,
-		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
-		MaxUploadBytes:     cfg.MaxUploadBytes,
-		MaxFilesPerBatch:   cfg.MaxFilesPerBatch,
+		Logger:               logger,
+		DB:                   db,
+		Uploader:             batchService,
+		Tasks:                taskService,
+		Images:               taskService,
+		CORSAllowedOrigins:   cfg.CORSAllowedOrigins,
+		MaxUploadBytes:       cfg.MaxUploadBytes,
+		MaxFilesPerBatch:     cfg.MaxFilesPerBatch,
+		MaxBatchBytes:        cfg.MaxBatchBytes,
+		MaxConcurrentUploads: cfg.MaxConcurrentUploads,
 	})
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

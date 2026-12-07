@@ -63,7 +63,7 @@ type BatchService struct {
 
 	now        func() time.Time
 	newTaskID  func() (string, error)
-	newBatchID func() (string, error)
+	newBatchID func(at time.Time) (string, error)
 }
 
 type uploadedFile struct {
@@ -193,7 +193,7 @@ func (s *BatchService) Upload(ctx context.Context, reader *multipart.Reader) (Ba
 		return BatchResult{}, ErrNoFiles
 	}
 
-	batchID, err := s.newBatchID()
+	batchID, err := s.newBatchID(s.now().UTC())
 	if err != nil {
 		s.rollback(files)
 		return BatchResult{}, fmt.Errorf("generate batch id: %w", err)
@@ -286,6 +286,7 @@ func (s *BatchService) publish(ctx context.Context, tasks []domain.Task, files [
 			// they never stay pending forever.
 			failed++
 			s.markFailed(ctx, task.ID, errQueueUnavailable, fmt.Errorf("not published: %w", firstErr))
+			s.removeFailedInput(task.ID)
 			continue
 		}
 
@@ -293,6 +294,7 @@ func (s *BatchService) publish(ctx context.Context, tasks []domain.Task, files [
 		if err != nil {
 			failed++
 			s.markFailed(ctx, task.ID, errOutputPath, err)
+			s.removeFailedInput(task.ID)
 			continue
 		}
 
@@ -301,9 +303,19 @@ func (s *BatchService) publish(ctx context.Context, tasks []domain.Task, files [
 			failed++
 			firstErr = err
 			s.markFailed(ctx, task.ID, errQueueUnavailable, err)
+			s.removeFailedInput(task.ID)
 		}
 	}
 	return failed
+}
+
+// removeFailedInput drops the input file of a task that will never reach a
+// worker. The task stays visible as failed in SQLite, but its bytes do not
+// linger on the shared volume forever.
+func (s *BatchService) removeFailedInput(taskID string) {
+	if err := s.storage.RemoveInput(taskID); err != nil {
+		s.logger.Error("remove unpublished input", "task_id", taskID, "error", err)
+	}
 }
 
 // markFailed stores a stable, client-facing reason and logs the internal cause.
@@ -337,12 +349,12 @@ func generateTaskID() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func generateBatchID() (string, error) {
+func generateBatchID(at time.Time) (string, error) {
 	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("read random bytes: %w", err)
 	}
-	return fmt.Sprintf("b-%s-%s", time.Now().UTC().Format("2006-01-02"), hex.EncodeToString(buf)), nil
+	return fmt.Sprintf("b-%s-%s", at.UTC().Format("2006-01-02"), hex.EncodeToString(buf)), nil
 }
 
 func sanitizeFilename(name string) string {

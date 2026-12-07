@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"apvs/internal/domain"
 )
@@ -33,14 +34,18 @@ func TestListTasks_Success(t *testing.T) {
 	workerID := "cpp-worker-1"
 	duration := int64(38)
 	errorText := "decode failed"
+	createdAt := time.Date(2026, 12, 4, 9, 15, 2, 123456789, time.UTC)
+	updatedAt := createdAt.Add(38 * time.Millisecond)
 
 	lister := &fakeLister{tasks: []domain.Task{
 		{
-			ID:       "0123456789abcdef",
-			BatchID:  "b-1",
-			Filename: "cat.jpg",
-			Filter:   domain.FilterGrayscale,
-			Status:   domain.StatusPending,
+			ID:        "0123456789abcdef",
+			BatchID:   "b-1",
+			Filename:  "cat.jpg",
+			Filter:    domain.FilterGrayscale,
+			Status:    domain.StatusPending,
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
 		},
 		{
 			ID:         "fedcba9876543210",
@@ -51,6 +56,8 @@ func TestListTasks_Success(t *testing.T) {
 			WorkerID:   &workerID,
 			DurationMS: &duration,
 			Error:      &errorText,
+			CreatedAt:  createdAt,
+			UpdatedAt:  updatedAt,
 		},
 	}}
 
@@ -88,6 +95,12 @@ func TestListTasks_Success(t *testing.T) {
 	}
 	if body[1].Error == nil || *body[1].Error != errorText {
 		t.Fatalf("error = %v, want %q", body[1].Error, errorText)
+	}
+	if body[0].CreatedAt != "2026-12-04T09:15:02.123456789Z" {
+		t.Fatalf("created_at = %q", body[0].CreatedAt)
+	}
+	if body[1].UpdatedAt != "2026-12-04T09:15:02.161456789Z" {
+		t.Fatalf("updated_at = %q", body[1].UpdatedAt)
 	}
 }
 

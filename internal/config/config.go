@@ -33,8 +33,11 @@ const (
 	defaultMaxFilesPerBatch       = 200
 	defaultMaxBatchBytes          = int64(2 << 30)
 	defaultMaxConcurrentUploads   = 2
+	maxUploadBytesCeiling         = int64(1 << 30)
+	maxFilesPerBatchCeiling       = 10000
 	maxBatchBytesCeiling          = int64(8 << 30)
 	maxConcurrentUploadsCeiling   = 16
+	maxResultPrefetchCeiling      = 100
 	defaultRabbitMQURL            = "amqp://guest:guest@localhost:5672/"
 	defaultRabbitMQResultPrefetch = 10
 	defaultCORSAllowedOrigin      = "http://localhost:3000"
@@ -54,6 +57,8 @@ type Config struct {
 	RabbitMQURL            string
 	RabbitMQResultPrefetch int
 	CORSAllowedOrigins     []string
+	// Warnings are non-fatal configuration concerns that the caller should log.
+	Warnings []string
 }
 
 // Load reads and validates configuration from environment variables.
@@ -95,11 +100,23 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if maxUploadBytes > maxUploadBytesCeiling {
+		return Config{}, fmt.Errorf(
+			"%s must not exceed %d bytes, got %d",
+			envMaxUploadBytes, maxUploadBytesCeiling, maxUploadBytes,
+		)
+	}
 	cfg.MaxUploadBytes = maxUploadBytes
 
 	maxFilesPerBatch, err := positiveIntFromEnv(envMaxFilesPerBatch, defaultMaxFilesPerBatch)
 	if err != nil {
 		return Config{}, err
+	}
+	if maxFilesPerBatch > maxFilesPerBatchCeiling {
+		return Config{}, fmt.Errorf(
+			"%s must not exceed %d, got %d",
+			envMaxFilesPerBatch, maxFilesPerBatchCeiling, maxFilesPerBatch,
+		)
 	}
 	cfg.MaxFilesPerBatch = maxFilesPerBatch
 
@@ -137,6 +154,12 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if prefetch > maxResultPrefetchCeiling {
+		return Config{}, fmt.Errorf(
+			"%s must not exceed %d, got %d",
+			envRabbitMQResultPrefetch, maxResultPrefetchCeiling, prefetch,
+		)
+	}
 	cfg.RabbitMQResultPrefetch = prefetch
 
 	if err := validateAMQPURL(cfg.RabbitMQURL); err != nil {
@@ -151,6 +174,26 @@ func Load() (Config, error) {
 	}
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return Config{}, fmt.Errorf("%s must not be empty", envDBPath)
+	}
+	for _, origin := range cfg.CORSAllowedOrigins {
+		if origin == "*" {
+			return Config{}, fmt.Errorf(
+				"%s must not contain \"*\": list explicit origins so credentials and uploads stay scoped",
+				envCORSAllowedOrigins,
+			)
+		}
+	}
+	if !filepath.IsAbs(cfg.DataDir) {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
+			"%s is relative (%q); it resolves against the process working directory",
+			envDataDir, cfg.DataDir,
+		))
+	}
+	if !filepath.IsAbs(cfg.DBPath) {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
+			"%s is relative (%q); it resolves against the process working directory",
+			envDBPath, cfg.DBPath,
+		))
 	}
 
 	return cfg, nil

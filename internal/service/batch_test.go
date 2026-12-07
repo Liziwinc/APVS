@@ -141,7 +141,7 @@ func newTestBatchService(t *testing.T, store BatchStore, files UploadStorage, pu
 		seq++
 		return fmt.Sprintf("%016x", seq), nil
 	}
-	svc.newBatchID = func() (string, error) { return "b-test", nil }
+	svc.newBatchID = func(time.Time) (string, error) { return "b-test", nil }
 	return svc
 }
 
@@ -374,7 +374,8 @@ func TestBatchService_Upload_PublishFailureMarksTask(t *testing.T) {
 
 	store := &fakeBatchStore{}
 	publisher := &fakePublisher{failOn: map[int]error{2: errors.New("channel closed")}}
-	svc := newTestBatchService(t, store, &fakeUploadStorage{}, publisher, 10)
+	files := &fakeUploadStorage{}
+	svc := newTestBatchService(t, store, files, publisher, 10)
 
 	reader := newMultipartReader(t,
 		[][2]string{{"filter", "grayscale"}},
@@ -395,6 +396,9 @@ func TestBatchService_Upload_PublishFailureMarksTask(t *testing.T) {
 	if _, ok := store.failed[store.created[1].ID]; !ok {
 		t.Fatalf("failed tasks = %v, want task %s", store.failed, store.created[1].ID)
 	}
+	if len(files.removed) != 1 || files.removed[0] != store.created[1].ID {
+		t.Fatalf("removed inputs = %v, want [%s]", files.removed, store.created[1].ID)
+	}
 }
 
 func TestBatchService_Upload_PublishFailureShortCircuitsRemaining(t *testing.T) {
@@ -402,7 +406,8 @@ func TestBatchService_Upload_PublishFailureShortCircuitsRemaining(t *testing.T) 
 
 	store := &fakeBatchStore{}
 	publisher := &fakePublisher{failOn: map[int]error{1: errors.New("connection refused")}}
-	svc := newTestBatchService(t, store, &fakeUploadStorage{}, publisher, 10)
+	files := &fakeUploadStorage{}
+	svc := newTestBatchService(t, store, files, publisher, 10)
 
 	reader := newMultipartReader(t,
 		[][2]string{{"filter", "grayscale"}},
@@ -428,6 +433,9 @@ func TestBatchService_Upload_PublishFailureShortCircuitsRemaining(t *testing.T) 
 		if _, ok := store.failed[task.ID]; !ok {
 			t.Fatalf("task %s was not marked failed", task.ID)
 		}
+	}
+	if len(files.removed) != 3 {
+		t.Fatalf("removed inputs = %d, want 3", len(files.removed))
 	}
 }
 
@@ -490,7 +498,7 @@ func TestBatchService_Upload_RejectsOversizedBatch(t *testing.T) {
 		seq++
 		return fmt.Sprintf("%016x", seq), nil
 	}
-	svc.newBatchID = func() (string, error) { return "b-test", nil }
+	svc.newBatchID = func(time.Time) (string, error) { return "b-test", nil }
 
 	reader := newMultipartReader(t,
 		[][2]string{{"filter", "grayscale"}},

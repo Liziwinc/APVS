@@ -18,7 +18,13 @@ type taskResponse struct {
 	WorkerID   *string       `json:"worker_id"`
 	DurationMS *int64        `json:"duration_ms"`
 	Error      *string       `json:"error"`
+	CreatedAt  string        `json:"created_at"`
+	UpdatedAt  string        `json:"updated_at"`
 }
+
+// responseTimeFormat keeps fixed nanosecond precision in JSON, matching the
+// storage format so clients can compare timestamps as strings.
+const responseTimeFormat = "2006-01-02T15:04:05.000000000Z07:00"
 
 func newTaskResponse(task domain.Task) taskResponse {
 	return taskResponse{
@@ -30,5 +36,7 @@ func newTaskResponse(task domain.Task) taskResponse {
 		WorkerID:   task.WorkerID,
 		DurationMS: task.DurationMS,
 		Error:      task.Error,
+		CreatedAt:  task.CreatedAt.UTC().Format(responseTimeFormat),
+		UpdatedAt:  task.UpdatedAt.UTC().Format(responseTimeFormat),
 	}
 }

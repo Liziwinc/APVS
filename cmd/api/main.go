@@ -33,6 +33,9 @@ func run() error {
 	}
 
 	logger := newLogger(cfg.LogLevel)
+	for _, warning := range cfg.Warnings {
+		logger.Warn("configuration warning", "detail", warning)
+	}
 	logger.Info("configuration loaded",
 		"http_addr", cfg.HTTPAddr,
 		"log_level", cfg.LogLevel.String(),
@@ -53,11 +56,19 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
 	}
-	defer func() {
+	dbClosed := false
+	closeDB := func() {
+		if dbClosed {
+			return
+		}
+		dbClosed = true
 		if err := db.Close(); err != nil {
 			logger.Error("close sqlite", "error", err)
 		}
-	}()
+	}
+	// Safety net for early returns; the normal path closes resources in
+	// stopAll's explicit order.
+	defer closeDB()
 
 	if err := db.Migrate(ctx); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
@@ -73,11 +84,17 @@ func run() error {
 	tasks := sqlite.NewTaskRepository(db)
 
 	connector := rabbitmq.NewConnector(cfg.RabbitMQURL)
-	defer func() {
+	connectorClosed := false
+	closeConnector := func() {
+		if connectorClosed {
+			return
+		}
+		connectorClosed = true
 		if err := connector.Close(); err != nil {
 			logger.Error("close rabbitmq connection", "error", err)
 		}
-	}()
+	}
+	defer closeConnector()
 
 	// The API must start even if RabbitMQ is briefly unavailable: the consumer
 	// reconnects with backoff, and uploads surface broker errors as 503.
@@ -90,11 +107,17 @@ func run() error {
 	cancelTopology()
 
 	publisher := rabbitmq.NewPublisher(connector)
-	defer func() {
+	publisherClosed := false
+	closePublisher := func() {
+		if publisherClosed {
+			return
+		}
+		publisherClosed = true
 		if err := publisher.Close(); err != nil {
 			logger.Error("close rabbitmq publisher", "error", err)
 		}
-	}()
+	}
+	defer closePublisher()
 
 	batchService, err := service.NewBatchService(tasks, store, publisher, logger, cfg.MaxFilesPerBatch, cfg.MaxBatchBytes)
 	if err != nil {
@@ -151,38 +174,52 @@ func run() error {
 		serveErr <- nil
 	}()
 
+	signalReceived := false
+	var runErr error
 	select {
 	case <-ctx.Done():
+		signalReceived = true
 		logger.Info("shutdown signal received")
 	case err := <-serveErr:
 		if err != nil {
-			return err
+			runErr = err
 		}
-		return nil
 	}
 
+	// Stop HTTP first so no new upload publishes while the consumer drains.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown http server: %w", err)
-	}
-	if err := <-serveErr; err != nil {
-		return err
+	if signalReceived {
+		if err := srv.Shutdown(shutdownCtx); err != nil && runErr == nil {
+			runErr = fmt.Errorf("shutdown http server: %w", err)
+		}
+		if err := <-serveErr; err != nil && runErr == nil {
+			runErr = err
+		}
 	}
 
+	// The consumer gets its own budget: after a long HTTP drain the shared
+	// shutdown context may already be exhausted.
 	stopConsumer()
+	consumerCtx, cancelConsumer := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancelConsumer()
 	select {
 	case err := <-consumerDone:
 		if err != nil {
 			logger.Error("result consumer stopped with error", "error", err)
 		}
-	case <-shutdownCtx.Done():
+	case <-consumerCtx.Done():
 		logger.Warn("result consumer shutdown timed out")
 	}
 
+	// Explicit order: HTTP -> consumer -> SQLite -> RabbitMQ.
+	closeDB()
+	closePublisher()
+	closeConnector()
+
 	logger.Info("http server stopped")
-	return nil
+	return runErr
 }
 
 func newLogger(level slog.Level) *slog.Logger {

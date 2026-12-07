@@ -164,14 +164,17 @@ func TestLoad_InvalidValues(t *testing.T) {
 		maxConcurrentUploads string
 		rabbitMQURL          string
 		resultPrefetch       string
+		corsOrigins          string
 	}{
 		{name: "unsupported log level", logLevel: "verbose"},
 		{name: "invalid shutdown duration", logLevel: "info", shutdownTimeout: "soon"},
 		{name: "non-positive shutdown duration", logLevel: "info", shutdownTimeout: "0s"},
 		{name: "invalid max upload bytes", logLevel: "info", maxUploadBytes: "abc"},
 		{name: "non-positive max upload bytes", logLevel: "info", maxUploadBytes: "0"},
+		{name: "max upload above ceiling", logLevel: "info", maxUploadBytes: "1073741825"},
 		{name: "invalid max files", logLevel: "info", maxFilesPerBatch: "1.5"},
 		{name: "non-positive max files", logLevel: "info", maxFilesPerBatch: "-1"},
+		{name: "max files above ceiling", logLevel: "info", maxFilesPerBatch: "10001"},
 		{name: "invalid max batch bytes", logLevel: "info", maxBatchBytes: "abc"},
 		{name: "non-positive max batch bytes", logLevel: "info", maxBatchBytes: "0"},
 		{name: "max batch smaller than a file", logLevel: "info", maxUploadBytes: "1048576", maxBatchBytes: "1024"},
@@ -181,8 +184,11 @@ func TestLoad_InvalidValues(t *testing.T) {
 		{name: "concurrency above ceiling", logLevel: "info", maxConcurrentUploads: "100"},
 		{name: "invalid result prefetch", logLevel: "info", resultPrefetch: "many"},
 		{name: "non-positive result prefetch", logLevel: "info", resultPrefetch: "0"},
+		{name: "result prefetch above ceiling", logLevel: "info", resultPrefetch: "101"},
 		{name: "unsupported amqp scheme", logLevel: "info", rabbitMQURL: "http://rabbitmq:5672/"},
 		{name: "missing amqp host", logLevel: "info", rabbitMQURL: "amqp:///vhost"},
+		{name: "cors wildcard", logLevel: "info", corsOrigins: "*"},
+		{name: "cors wildcard among origins", logLevel: "info", corsOrigins: "http://localhost:3000,*"},
 	}
 
 	for _, tt := range tests {
@@ -197,11 +203,58 @@ func TestLoad_InvalidValues(t *testing.T) {
 			t.Setenv(envMaxConcurrentUploads, tt.maxConcurrentUploads)
 			t.Setenv(envRabbitMQURL, tt.rabbitMQURL)
 			t.Setenv(envRabbitMQResultPrefetch, tt.resultPrefetch)
+			t.Setenv(envCORSAllowedOrigins, tt.corsOrigins)
 
 			if _, err := Load(); err == nil {
 				t.Fatal("Load() error = nil, want error")
 			}
 		})
+	}
+}
+
+func TestLoad_WhitespaceFallsBackToDefaults(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(envMaxUploadBytes, "  ")
+	t.Setenv(envMaxFilesPerBatch, "  ")
+	t.Setenv(envRabbitMQResultPrefetch, "  ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.MaxUploadBytes != defaultMaxUploadBytes ||
+		cfg.MaxFilesPerBatch != defaultMaxFilesPerBatch ||
+		cfg.RabbitMQResultPrefetch != defaultRabbitMQResultPrefetch {
+		t.Fatalf("whitespace values did not fall back: %+v", cfg)
+	}
+}
+
+func TestLoad_WarnsOnRelativePaths(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(envDataDir, "relative-data")
+	t.Setenv(envDBPath, "relative.sqlite")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.Warnings) < 2 {
+		t.Fatalf("Warnings = %v, want one per relative path", cfg.Warnings)
+	}
+}
+
+func TestLoad_NoWarningsForAbsolutePaths(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	t.Setenv(envDataDir, dir)
+	t.Setenv(envDBPath, filepath.Join(dir, "db.sqlite"))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("Warnings = %v, want none", cfg.Warnings)
 	}
 }
 
@@ -234,7 +287,6 @@ func TestParseOrigins(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -271,7 +323,6 @@ func TestParseLogLevel(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 

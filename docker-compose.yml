@@ -1,5 +1,7 @@
 services:
   rabbitmq:
+    # Tags track a minor version on purpose: digest pinning is out of scope for
+    # the course. Bump manually and re-run the smoke scenario.
     image: rabbitmq:4-management-alpine
     hostname: rabbitmq
     restart: unless-stopped
@@ -22,7 +24,7 @@ services:
   # short-lived root container fixes ownership before the API starts.
   data-init:
     image: alpine:3.22
-    command: ["sh", "-c", "chown -R 10001:10001 /data"]
+    command: ["sh", "-c", "test \"$(stat -c %u /data)\" = 10001 || chown -R 10001:10001 /data"]
     volumes:
       - data:/data
     restart: "no"
@@ -38,7 +40,8 @@ services:
       data-init:
         condition: service_completed_successfully
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    stop_grace_period: 20s
     environment:
       HTTP_ADDR: ${HTTP_ADDR:-:8080}
       DATA_DIR: ${DATA_DIR:-/data}

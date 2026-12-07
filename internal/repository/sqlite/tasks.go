@@ -96,14 +96,22 @@ func (r *TaskRepository) Get(ctx context.Context, taskID string) (*domain.Task, 
 }
 
 // List returns tasks ordered by creation time, optionally filtered by batch.
-func (r *TaskRepository) List(ctx context.Context, batchID string) ([]domain.Task, error) {
+// A positive limit enables pagination; offset is ignored when limit is 0.
+func (r *TaskRepository) List(ctx context.Context, batchID string, limit, offset int) ([]domain.Task, error) {
 	query := `SELECT ` + taskColumns + ` FROM tasks`
-	args := make([]any, 0, 1)
+	args := make([]any, 0, 3)
 	if batchID != "" {
 		query += ` WHERE batch_id = ?`
 		args = append(args, batchID)
 	}
 	query += ` ORDER BY created_at ASC, task_id ASC`
+	if limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		args = append(args, limit, offset)
+	} else if offset > 0 {
+		query += ` LIMIT -1 OFFSET ?`
+		args = append(args, offset)
+	}
 
 	rows, err := r.conn.QueryContext(ctx, query, args...)
 	if err != nil {

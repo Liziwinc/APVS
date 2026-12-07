@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,13 +35,22 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		}
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
-	conn, err := sql.Open("sqlite", dsn)
+	// Build the DSN through url.URL so that a '?' or '&' in the configured
+	// path cannot be mistaken for a connection parameter.
+	dsnURL := url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+	}
+	conn, err := sql.Open("sqlite", dsnURL.String())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
 	// A single connection avoids SQLITE_BUSY for the coursework write volume.
+	//
+	// Rule for this package: inside a transaction use only tx. Calling r.conn
+	// while tx is open would wait for the only connection forever.
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
 

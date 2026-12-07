@@ -13,7 +13,7 @@ import (
 // TaskQueries reads tasks for the HTTP API.
 type TaskQueries interface {
 	Get(ctx context.Context, taskID string) (*domain.Task, error)
-	List(ctx context.Context, batchID string) ([]domain.Task, error)
+	List(ctx context.Context, batchID string, limit, offset int) ([]domain.Task, error)
 }
 
 // ImageStorage resolves paths of stored input and output images.
@@ -33,9 +33,10 @@ func NewTaskService(store TaskQueries, images ImageStorage) *TaskService {
 	return &TaskService{store: store, images: images}
 }
 
-// List returns all tasks or only those of one batch.
-func (s *TaskService) List(ctx context.Context, batchID string) ([]domain.Task, error) {
-	tasks, err := s.store.List(ctx, strings.TrimSpace(batchID))
+// List returns tasks of one batch (or all tasks) with optional pagination.
+// limit <= 0 means no limit.
+func (s *TaskService) List(ctx context.Context, batchID string, limit, offset int) ([]domain.Task, error) {
+	tasks, err := s.store.List(ctx, strings.TrimSpace(batchID), limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}

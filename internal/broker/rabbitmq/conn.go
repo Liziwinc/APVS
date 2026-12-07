@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -144,7 +145,20 @@ func (c *Connector) connection(ctx context.Context) (*amqp.Connection, error) {
 		return c.conn, nil
 	}
 	c.conn = conn
+	// React to a broker-side close immediately instead of waiting for the next
+	// publish to fail and reconnect.
+	go c.watchConnection(conn)
 	return conn, nil
+}
+
+func (c *Connector) watchConnection(conn *amqp.Connection) {
+	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
+	err, ok := <-closed
+	if !ok {
+		return
+	}
+	c.dropConnection(conn)
+	slog.Warn("rabbitmq connection closed by broker", "error", err)
 }
 
 func (c *Connector) dial(ctx context.Context) (*amqp.Connection, error) {
@@ -174,6 +188,9 @@ func (c *Connector) dial(ctx context.Context) (*amqp.Connection, error) {
 }
 
 func (c *Connector) dropConnection(conn *amqp.Connection) {
+	if conn == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

@@ -82,15 +82,15 @@ func newUploadRequest(t *testing.T) *http.Request {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 
+	if err := writer.WriteField("filter", "grayscale"); err != nil {
+		t.Fatalf("WriteField() error = %v", err)
+	}
 	part, err := writer.CreateFormFile("files", "cat.jpg")
 	if err != nil {
 		t.Fatalf("CreateFormFile() error = %v", err)
 	}
 	if _, err := part.Write([]byte("image")); err != nil {
 		t.Fatalf("write file part: %v", err)
-	}
-	if err := writer.WriteField("filter", "grayscale"); err != nil {
-		t.Fatalf("WriteField() error = %v", err)
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -99,6 +99,63 @@ func newUploadRequest(t *testing.T) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	return req
+}
+
+// readingUploader drains the multipart body like the real service does, so a
+// MaxBytesReader violation surfaces as a read error.
+type readingUploader struct{}
+
+func (readingUploader) Upload(_ context.Context, reader *multipart.Reader) (service.BatchResult, error) {
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			return service.BatchResult{}, nil
+		}
+		if err != nil {
+			return service.BatchResult{}, err
+		}
+		if _, err := io.Copy(io.Discard, part); err != nil {
+			return service.BatchResult{}, err
+		}
+	}
+}
+
+func TestUpload_RealBodyOverLimitReturns413(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Dependencies{
+		Logger:        discardLogger(),
+		Uploader:      readingUploader{},
+		MaxBatchBytes: 64,
+	})
+
+	// maxUploadBody adds a fixed multipart overhead, so the body must be
+	// comfortably larger than one mebibyte to trip MaxBytesReader.
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("filter", "grayscale"); err != nil {
+		t.Fatalf("WriteField() error = %v", err)
+	}
+	part, err := writer.CreateFormFile("files", "big.jpg")
+	if err != nil {
+		t.Fatalf("CreateFormFile() error = %v", err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("x"), 2<<20)); err != nil {
+		t.Fatalf("write file part: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
 }
 
 func TestUpload_Success(t *testing.T) {

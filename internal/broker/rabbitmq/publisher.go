@@ -124,6 +124,9 @@ func (p *Publisher) channelLocked(ctx context.Context) (*amqp.Channel, error) {
 		closeChannel(ch)
 		return nil, fmt.Errorf("enable publisher confirms: %w", err)
 	}
+	// Re-declaring durable queues on each new channel costs one RTT but keeps
+	// the publisher working if the broker lost its definitions (for example,
+	// an operator wiped rabbitmq_data). The calls are idempotent.
 	if err := DeclareTopology(ch); err != nil {
 		closeChannel(ch)
 		return nil, err
@@ -134,6 +137,9 @@ func (p *Publisher) channelLocked(ctx context.Context) (*amqp.Channel, error) {
 }
 
 func (p *Publisher) resetLocked() {
+	if p.ch == nil {
+		return
+	}
 	closeChannel(p.ch)
 	p.ch = nil
 }

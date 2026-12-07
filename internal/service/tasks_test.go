@@ -16,6 +16,8 @@ type fakeTaskQueries struct {
 	tasks    []domain.Task
 	listErr  error
 	batchID  string
+	limit    int
+	offset   int
 }
 
 func (f *fakeTaskQueries) Get(context.Context, string) (*domain.Task, error) {
@@ -26,8 +28,10 @@ func (f *fakeTaskQueries) Get(context.Context, string) (*domain.Task, error) {
 	return f.task, nil
 }
 
-func (f *fakeTaskQueries) List(_ context.Context, batchID string) ([]domain.Task, error) {
+func (f *fakeTaskQueries) List(_ context.Context, batchID string, limit, offset int) ([]domain.Task, error) {
 	f.batchID = batchID
+	f.limit = limit
+	f.offset = offset
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -55,7 +59,7 @@ func TestTaskService_List_TrimsBatchID(t *testing.T) {
 	store := &fakeTaskQueries{tasks: []domain.Task{{ID: testTaskID}}}
 	svc := NewTaskService(store, &fakeImageStore{})
 
-	tasks, err := svc.List(context.Background(), "  b-1  ")
+	tasks, err := svc.List(context.Background(), "  b-1  ", 25, 50)
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}
@@ -65,6 +69,9 @@ func TestTaskService_List_TrimsBatchID(t *testing.T) {
 	if store.batchID != "b-1" {
 		t.Fatalf("batchID = %q, want %q", store.batchID, "b-1")
 	}
+	if store.limit != 25 || store.offset != 50 {
+		t.Fatalf("pagination = %d/%d, want 25/50", store.limit, store.offset)
+	}
 }
 
 func TestTaskService_List_Error(t *testing.T) {
@@ -73,7 +80,7 @@ func TestTaskService_List_Error(t *testing.T) {
 	listErr := errors.New("database is locked")
 	svc := NewTaskService(&fakeTaskQueries{listErr: listErr}, &fakeImageStore{})
 
-	_, err := svc.List(context.Background(), "")
+	_, err := svc.List(context.Background(), "", 0, 0)
 	if !errors.Is(err, listErr) {
 		t.Fatalf("List() error = %v, want %v", err, listErr)
 	}

@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,12 @@ func (s *Store) SaveInput(ctx context.Context, taskID string, reader io.Reader) 
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return "", "", fmt.Errorf("rename input file: %w", err)
 	}
+	// The file content is already synced, but the directory entry is not.
+	// Without this a power loss can leave the task in SQLite while the file
+	// disappears from /data/input.
+	if err := syncDir(s.inputDir); err != nil {
+		return "", "", fmt.Errorf("sync input directory: %w", err)
+	}
 	return finalPath, format, nil
 }
 
@@ -168,15 +175,16 @@ func (s *Store) OutputPath(taskID string) (string, error) {
 
 // RemoveInput removes a stored input file if it exists.
 func (s *Store) RemoveInput(taskID string) error {
-	path, err := s.ResolveInput(taskID)
-	if errors.Is(err, ErrFileNotFound) {
-		return nil
-	}
-	if err != nil {
+	if err := validateTaskID(taskID); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove input %s: %w", path, err)
+	// os.Remove already ignores a missing file, so there is no need to stat
+	// first and race with another cleanup.
+	for _, format := range []Format{FormatJPEG, FormatPNG} {
+		path := filepath.Join(s.inputDir, taskID+"."+format.Extension())
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove input %s: %w", path, err)
+		}
 	}
 	return nil
 }
@@ -186,12 +194,13 @@ func (s *Store) findFile(taskID, dir string, formats ...Format) (string, error) 
 		return "", err
 	}
 
+	found := make([]string, 0, len(formats))
 	for _, format := range formats {
 		path := filepath.Join(dir, taskID+"."+format.Extension())
 		info, err := os.Stat(path)
 		switch {
 		case err == nil && !info.IsDir():
-			return path, nil
+			found = append(found, path)
 		case err == nil:
 			continue
 		case errors.Is(err, os.ErrNotExist):
@@ -201,7 +210,30 @@ func (s *Store) findFile(taskID, dir string, formats ...Format) (string, error) 
 		}
 	}
 
-	return "", fmt.Errorf("file for task %s: %w", taskID, ErrFileNotFound)
+	if len(found) == 0 {
+		return "", fmt.Errorf("file for task %s: %w", taskID, ErrFileNotFound)
+	}
+	if len(found) > 1 {
+		// Both .jpg and .png exist for one task: a bug or a leftover from an
+		// older run. Keep the deterministic first match but make it visible.
+		slog.Warn("multiple files for task, using the first",
+			"task_id", taskID,
+			"chosen", found[0],
+			"duplicates", found[1:],
+		)
+	}
+	return found[0], nil
+}
+
+func syncDir(dir string) error {
+	handle, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = handle.Close()
+	}()
+	return handle.Sync()
 }
 
 func detectFormat(reader io.Reader) (Format, io.Reader, error) {

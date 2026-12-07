@@ -2,7 +2,10 @@ package rabbitmq
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"apvs/internal/domain"
 )
@@ -73,10 +76,29 @@ func TestTaskMessage_Validate(t *testing.T) {
 			message: NewTaskMessage("0123456789abcdef", domain.FilterInvert, "/data/input/a.jpg", ""),
 			wantErr: true,
 		},
+		{
+			name:    "relative input path",
+			message: NewTaskMessage("0123456789abcdef", domain.FilterInvert, "data/input/a.jpg", "/data/output/a.jpg"),
+			wantErr: true,
+		},
+		{
+			name:    "newline in output path",
+			message: NewTaskMessage("0123456789abcdef", domain.FilterInvert, "/data/input/a.jpg", "/data/output/a.jpg\n"),
+			wantErr: true,
+		},
+		{
+			name:    "nul in input path",
+			message: NewTaskMessage("0123456789abcdef", domain.FilterInvert, "/data/input/a\x00.jpg", "/data/output/a.jpg"),
+			wantErr: true,
+		},
+		{
+			name:    "unclean input path",
+			message: NewTaskMessage("0123456789abcdef", domain.FilterInvert, "/data/input/../input/a.jpg", "/data/output/a.jpg"),
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -141,7 +163,6 @@ func TestDecodeResult(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -162,5 +183,26 @@ func TestDecodeResult(t *testing.T) {
 				t.Fatalf("Error = %q, want %q", *got.Error, *tt.want.Error)
 			}
 		})
+	}
+}
+
+func TestDecodeResult_TruncatesLongError(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("я", domain.MaxResultErrorRunes+50)
+	body := fmt.Sprintf(
+		`{"task_id":"0123456789abcdef","status":"failed","worker_id":"w","duration_ms":1,"error":%q}`,
+		long,
+	)
+
+	result, err := DecodeResult([]byte(body))
+	if err != nil {
+		t.Fatalf("DecodeResult() error = %v", err)
+	}
+	if result.Error == nil {
+		t.Fatal("Error = nil, want truncated text")
+	}
+	if got := utf8.RuneCountInString(*result.Error); got != domain.MaxResultErrorRunes {
+		t.Fatalf("error length = %d runes, want %d", got, domain.MaxResultErrorRunes)
 	}
 }

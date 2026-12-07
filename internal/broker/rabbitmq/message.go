@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"apvs/internal/domain"
@@ -35,16 +36,35 @@ func (m TaskMessage) Validate() error {
 	if strings.TrimSpace(m.TaskID) == "" {
 		return errors.New("task_id is empty")
 	}
-	switch m.Filter {
-	case domain.FilterGrayscale, domain.FilterBlur, domain.FilterInvert:
-	default:
-		return fmt.Errorf("%w: %q", domain.ErrInvalidFilter, m.Filter)
+	if _, err := domain.ParseFilter(string(m.Filter)); err != nil {
+		return err
 	}
-	if strings.TrimSpace(m.InputPath) == "" {
-		return errors.New("input_path is empty")
+	if err := validateMessagePath(m.InputPath); err != nil {
+		return fmt.Errorf("input_path: %w", err)
 	}
-	if strings.TrimSpace(m.OutputPath) == "" {
-		return errors.New("output_path is empty")
+	if err := validateMessagePath(m.OutputPath); err != nil {
+		return fmt.Errorf("output_path: %w", err)
+	}
+	return nil
+}
+
+// validateMessagePath rejects values that a worker could not safely open: an
+// embedded NUL or newline truncates/poisons the path in C++, and a relative
+// path depends on the worker working directory.
+func validateMessagePath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("path is empty")
+	}
+	for _, char := range path {
+		if char < 0x20 || char == 0x7f {
+			return errors.New("path contains control characters")
+		}
+	}
+	if !filepath.IsAbs(path) {
+		return errors.New("path must be absolute")
+	}
+	if filepath.Clean(path) != path {
+		return errors.New("path must be clean")
 	}
 	return nil
 }
@@ -66,6 +86,11 @@ func DecodeResult(body []byte) (domain.Result, error) {
 	}
 	if msg.Error != nil && strings.TrimSpace(*msg.Error) == "" {
 		msg.Error = nil
+	}
+	if msg.Error != nil {
+		// Keep a runaway worker error out of SQLite and the tasks response.
+		truncated := domain.TruncateResultError(*msg.Error)
+		msg.Error = &truncated
 	}
 
 	status, err := domain.ParseStatus(msg.Status)

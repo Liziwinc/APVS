@@ -16,10 +16,14 @@ type fakeLister struct {
 	tasks   []domain.Task
 	err     error
 	batchID string
+	limit   int
+	offset  int
 }
 
-func (f *fakeLister) List(_ context.Context, batchID string) ([]domain.Task, error) {
+func (f *fakeLister) List(_ context.Context, batchID string, limit, offset int) ([]domain.Task, error) {
 	f.batchID = batchID
+	f.limit = limit
+	f.offset = offset
 	return f.tasks, f.err
 }
 
@@ -61,6 +65,9 @@ func TestListTasks_Success(t *testing.T) {
 	}
 	if lister.batchID != "b-1" {
 		t.Fatalf("batchID = %q, want %q", lister.batchID, "b-1")
+	}
+	if lister.limit != defaultTaskListLimit || lister.offset != 0 {
+		t.Fatalf("pagination = %d/%d, want %d/0", lister.limit, lister.offset, defaultTaskListLimit)
 	}
 
 	var body []taskResponse
@@ -129,5 +136,54 @@ func TestListTasks_MissingService(t *testing.T) {
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+}
+
+func TestListTasks_Pagination(t *testing.T) {
+	t.Parallel()
+
+	lister := &fakeLister{}
+	router := NewRouter(Dependencies{Logger: discardLogger(), Tasks: lister})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks?limit=25&offset=50", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if lister.limit != 25 || lister.offset != 50 {
+		t.Fatalf("pagination = %d/%d, want 25/50", lister.limit, lister.offset)
+	}
+}
+
+func TestListTasks_RejectsInvalidPagination(t *testing.T) {
+	t.Parallel()
+
+	tests := []string{
+		"?limit=0",
+		"?limit=-1",
+		"?limit=abc",
+		"?limit=999999",
+		"?offset=-1",
+		"?offset=abc",
+	}
+
+	for _, query := range tests {
+		t.Run(query, func(t *testing.T) {
+			t.Parallel()
+
+			router := NewRouter(Dependencies{Logger: discardLogger(), Tasks: &fakeLister{}})
+			req := httptest.NewRequest(http.MethodGet, "/api/tasks"+query, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", ct)
+			}
+		})
 	}
 }

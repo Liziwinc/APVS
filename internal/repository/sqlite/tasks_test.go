@@ -113,7 +113,7 @@ func TestTaskRepository_List(t *testing.T) {
 		t.Fatalf("CreateBatch() error = %v", err)
 	}
 
-	all, err := repo.List(ctx, "")
+	all, err := repo.List(ctx, "", 0, 0)
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}
@@ -124,7 +124,7 @@ func TestTaskRepository_List(t *testing.T) {
 		t.Fatalf("unexpected order: %s, %s, %s", all[0].ID, all[1].ID, all[2].ID)
 	}
 
-	batch, err := repo.List(ctx, "b-2026-12-05-01")
+	batch, err := repo.List(ctx, "b-2026-12-05-01", 0, 0)
 	if err != nil {
 		t.Fatalf("List(batch) error = %v", err)
 	}
@@ -143,7 +143,7 @@ func TestTaskRepository_List_EmptyReturnsEmptySlice(t *testing.T) {
 
 	repo := newTestRepository(t)
 
-	tasks, err := repo.List(context.Background(), "")
+	tasks, err := repo.List(context.Background(), "", 0, 0)
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}
@@ -378,5 +378,39 @@ func TestTaskRepository_CreateBatch_Empty(t *testing.T) {
 
 	if err := repo.CreateBatch(context.Background(), nil); err != nil {
 		t.Fatalf("CreateBatch(nil) error = %v", err)
+	}
+}
+
+func TestTaskRepository_List_Pagination(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	repo := newTestRepository(t)
+	if err := repo.CreateBatch(ctx, testTasks()); err != nil {
+		t.Fatalf("CreateBatch() error = %v", err)
+	}
+
+	page, err := repo.List(ctx, "", 1, 1)
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(page) != 1 || page[0].ID != taskIDTwo {
+		t.Fatalf("page = %+v, want one task %s", page, taskIDTwo)
+	}
+
+	batchPage, err := repo.List(ctx, "b-2026-12-05-01", 1, 1)
+	if err != nil {
+		t.Fatalf("List(batch) error = %v", err)
+	}
+	if len(batchPage) != 1 || batchPage[0].ID != taskIDTwo {
+		t.Fatalf("batch page = %+v, want one task %s", batchPage, taskIDTwo)
+	}
+
+	offsetOnly, err := repo.List(ctx, "", 0, 2)
+	if err != nil {
+		t.Fatalf("List(offset only) error = %v", err)
+	}
+	if len(offsetOnly) != 1 || offsetOnly[0].ID != taskIDThree {
+		t.Fatalf("offset-only page = %+v, want %s", offsetOnly, taskIDThree)
 	}
 }

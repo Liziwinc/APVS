@@ -15,9 +15,9 @@ type BatchUploader interface {
 	Upload(ctx context.Context, reader *multipart.Reader) (service.BatchResult, error)
 }
 
-// TaskLister returns tasks, optionally filtered by batch.
+// TaskLister returns tasks, optionally filtered by batch and paginated.
 type TaskLister interface {
-	List(ctx context.Context, batchID string) ([]domain.Task, error)
+	List(ctx context.Context, batchID string, limit, offset int) ([]domain.Task, error)
 }
 
 // ImageResolver returns the on-disk path of an input or output image.
@@ -82,7 +82,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	return requestIDMiddleware(
 		loggingMiddleware(logger,
 			recoverMiddleware(logger,
-				corsMiddleware(deps.CORSAllowedOrigins, mux),
+				corsMiddleware(deps.CORSAllowedOrigins,
+					jsonNotFoundFallback(mux, logger),
+				),
 			),
 		),
 	)

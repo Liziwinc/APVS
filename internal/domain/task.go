@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Filter identifies an image processing filter.
@@ -94,12 +95,26 @@ type Result struct {
 	Error      *string
 }
 
+// MaxResultErrorRunes bounds the worker error text stored in SQLite. A worker
+// bug or a verbose stack trace must not inflate the database and the JSON
+// response of GET /api/tasks.
+const MaxResultErrorRunes = 1024
+
+// TruncateResultError shortens a worker error to MaxResultErrorRunes runes.
+func TruncateResultError(text string) string {
+	if utf8.RuneCountInString(text) <= MaxResultErrorRunes {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:MaxResultErrorRunes])
+}
+
 // Validate checks that a result has a terminal status and required fields.
 func (r Result) Validate() error {
 	if strings.TrimSpace(r.TaskID) == "" {
 		return errors.New("task id is empty")
 	}
-	if r.Status != StatusDone && r.Status != StatusFailed {
+	if !r.Status.Valid() || !r.Status.Terminal() {
 		return fmt.Errorf("%w: %q", ErrInvalidStatus, r.Status)
 	}
 	if strings.TrimSpace(r.WorkerID) == "" {

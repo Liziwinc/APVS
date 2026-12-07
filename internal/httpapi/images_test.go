@@ -148,3 +148,52 @@ func TestGetImage_MissingService(t *testing.T) {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
 	}
 }
+
+type notFoundQueries struct{}
+
+func (notFoundQueries) Get(context.Context, string) (*domain.Task, error) {
+	return nil, domain.ErrTaskNotFound
+}
+
+func (notFoundQueries) List(context.Context, string, int, int) ([]domain.Task, error) {
+	return nil, nil
+}
+
+type panicImageStore struct{}
+
+func (panicImageStore) ResolveInput(string) (string, error) {
+	panic("image path resolved for an unknown task")
+}
+
+func (panicImageStore) ResolveOutput(string) (string, error) {
+	panic("image path resolved for an unknown task")
+}
+
+func TestGetImage_RejectsPathTraversal(t *testing.T) {
+	t.Parallel()
+
+	// The real task service must check the database before touching storage.
+	images := service.NewTaskService(notFoundQueries{}, panicImageStore{})
+	router := NewRouter(Dependencies{Logger: discardLogger(), Images: images})
+
+	paths := []string{
+		"/api/images/input/../../etc/passwd",
+		"/api/images/input/..%2F..%2Fetc%2Fpasswd",
+		"/api/images/input/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+		"/api/images/input/0123456789abcdef/../../etc/passwd",
+	}
+
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code == http.StatusOK {
+				t.Fatalf("status = %d for traversal path %q", rec.Code, path)
+			}
+		})
+	}
+}

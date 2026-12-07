@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -194,5 +195,97 @@ func TestConsumer_HandleDelivery_AckFailureIsNotFatal(t *testing.T) {
 	}
 	if len(ack.nackRecords()) != 0 {
 		t.Fatalf("nack count = %d, want 0", len(ack.nackRecords()))
+	}
+}
+
+func TestConsumer_HandleDelivery_DropsAfterTransientLimit(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{}
+	consumer := newTestConsumer(func(context.Context, domain.Result) error {
+		return errors.New("database is locked")
+	})
+	consumer.maxTransientAttempts = 2
+
+	deadLettered := 0
+	consumer.deadLetter = func(context.Context, amqp.Delivery) error {
+		deadLettered++
+		return nil
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: uint64(attempt), Body: []byte(validResultJSON)}
+		acked, err := consumer.handleDelivery(context.Background(), delivery)
+		if acked {
+			t.Fatalf("attempt %d: acked = true, want false", attempt)
+		}
+		if attempt == 1 && err == nil {
+			t.Fatal("first failure must be returned as transient")
+		}
+		if attempt == 2 && err != nil {
+			t.Fatalf("second failure error = %v, want nil (result dropped)", err)
+		}
+	}
+
+	nacks := ack.nackRecords()
+	if len(nacks) != 2 {
+		t.Fatalf("nack count = %d, want 2", len(nacks))
+	}
+	if !nacks[0].requeue {
+		t.Fatal("first nack requeue = false, want true")
+	}
+	if nacks[1].requeue {
+		t.Fatal("second nack requeue = true, want false")
+	}
+	if deadLettered != 1 {
+		t.Fatalf("dead-lettered = %d, want 1", deadLettered)
+	}
+}
+
+func TestConsumer_HandleDelivery_DeadLettersPoison(t *testing.T) {
+	t.Parallel()
+
+	ack := &fakeAcknowledger{}
+	consumer := newTestConsumer(func(context.Context, domain.Result) error {
+		t.Fatal("handler must not be called for poison messages")
+		return nil
+	})
+
+	var got amqp.Delivery
+	consumer.deadLetter = func(_ context.Context, delivery amqp.Delivery) error {
+		got = delivery
+		return nil
+	}
+
+	delivery := amqp.Delivery{Acknowledger: ack, DeliveryTag: 4, MessageId: "t-1", Body: []byte(`{"task_id":`)}
+	if acked, err := consumer.handleDelivery(context.Background(), delivery); acked || err != nil {
+		t.Fatalf("handleDelivery() = %v, %v; want false, nil", acked, err)
+	}
+	if got.MessageId != "t-1" {
+		t.Fatalf("dead-lettered message id = %q, want %q", got.MessageId, "t-1")
+	}
+	nacks := ack.nackRecords()
+	if len(nacks) != 1 || nacks[0].requeue {
+		t.Fatalf("nacks = %+v, want one non-requeue nack", nacks)
+	}
+}
+
+func TestNextBackoff(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		current time.Duration
+		want    time.Duration
+	}{
+		{current: minBackoff, want: 2 * minBackoff},
+		{current: maxBackoff / 2, want: maxBackoff},
+		{current: maxBackoff, want: maxBackoff},
+		{current: 2 * maxBackoff, want: maxBackoff},
+	}
+
+	for _, tt := range tests {
+		if got := nextBackoff(tt.current); got != tt.want {
+			t.Fatalf("nextBackoff(%s) = %s, want %s", tt.current, got, tt.want)
+		}
 	}
 }

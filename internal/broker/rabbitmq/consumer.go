@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	defaultResultPrefetch = 10
-	defaultConsumerTag    = "apvs-api-results"
-	minBackoff            = time.Second
-	maxBackoff            = 30 * time.Second
+	defaultResultPrefetch       = 10
+	defaultConsumerTag          = "apvs-api-results"
+	defaultMaxTransientAttempts = 5
+	backoffResetAfterAcks       = 10
+	minBackoff                  = time.Second
+	maxBackoff                  = 30 * time.Second
 )
 
 // ResultHandlerFunc applies a worker result. Returning an error marks the
@@ -26,17 +28,30 @@ type ResultHandlerFunc func(ctx context.Context, result domain.Result) error
 
 // ConsumerOptions configures the result consumer.
 type ConsumerOptions struct {
-	Prefetch    int
-	ConsumerTag string
+	Prefetch int
+	// MaxTransientAttempts bounds requeues of one result when the handler keeps
+	// failing (for example, a schema mismatch the database will never accept).
+	// After the limit the delivery is dropped instead of spinning forever.
+	MaxTransientAttempts int
+	ConsumerTag          string
 }
 
 // Consumer consumes image_results and settles each delivery manually.
 type Consumer struct {
-	connector   *Connector
-	handler     ResultHandlerFunc
-	logger      *slog.Logger
-	prefetch    int
-	consumerTag string
+	handler              ResultHandlerFunc
+	logger               *slog.Logger
+	prefetch             int
+	consumerTag          string
+	maxTransientAttempts int
+
+	// newChannel is a seam for tests; production uses connector.NewChannel.
+	newChannel func(context.Context) (*amqp.Channel, error)
+	// deadLetter publishes poison messages to the results DLQ. It is set per
+	// subscription because it needs the active channel.
+	deadLetter func(context.Context, amqp.Delivery) error
+	// transientAttempts survives reconnects, so a permanently failing result
+	// cannot requeue forever. Only runOnce's goroutine touches it.
+	transientAttempts map[string]int
 }
 
 // NewConsumer returns a result consumer. Nil logger falls back to slog.Default.
@@ -47,17 +62,25 @@ func NewConsumer(connector *Connector, handler ResultHandlerFunc, logger *slog.L
 	if opts.Prefetch <= 0 {
 		opts.Prefetch = defaultResultPrefetch
 	}
+	if opts.MaxTransientAttempts <= 0 {
+		opts.MaxTransientAttempts = defaultMaxTransientAttempts
+	}
 	if opts.ConsumerTag == "" {
 		opts.ConsumerTag = defaultConsumerTag
 	}
 
-	return &Consumer{
-		connector:   connector,
-		handler:     handler,
-		logger:      logger,
-		prefetch:    opts.Prefetch,
-		consumerTag: opts.ConsumerTag,
+	consumer := &Consumer{
+		handler:              handler,
+		logger:               logger,
+		prefetch:             opts.Prefetch,
+		consumerTag:          opts.ConsumerTag,
+		maxTransientAttempts: opts.MaxTransientAttempts,
+		transientAttempts:    make(map[string]int),
 	}
+	if connector != nil {
+		consumer.newChannel = connector.NewChannel
+	}
+	return consumer
 }
 
 // Run consumes results until ctx is cancelled, reconnecting with backoff on
@@ -70,7 +93,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if handled > 0 {
+		// One message is not proof of a stable connection: a broker that
+		// restarts after each delivery would otherwise keep the 1s backoff.
+		if handled >= backoffResetAfterAcks {
 			backoff = minBackoff
 		}
 		if err != nil {
@@ -87,19 +112,22 @@ func (c *Consumer) Run(ctx context.Context) error {
 		case <-time.After(jitter(backoff)):
 		}
 
-		if backoff < maxBackoff {
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		}
+		backoff = nextBackoff(backoff)
 	}
+}
+
+func nextBackoff(current time.Duration) time.Duration {
+	next := current * 2
+	if next > maxBackoff {
+		return maxBackoff
+	}
+	return next
 }
 
 // runOnce consumes until the delivery channel closes. It returns the number of
 // successfully acked results so Run can reset its backoff after real progress.
 func (c *Consumer) runOnce(ctx context.Context) (int, error) {
-	ch, err := c.connector.NewChannel(ctx)
+	ch, err := c.newChannel(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -111,6 +139,24 @@ func (c *Consumer) runOnce(ctx context.Context) (int, error) {
 	if err := ch.Qos(c.prefetch, 0, false); err != nil {
 		return 0, fmt.Errorf("set prefetch %d: %w", c.prefetch, err)
 	}
+
+	c.deadLetter = func(ctx context.Context, delivery amqp.Delivery) error {
+		return ch.PublishWithContext(ctx,
+			"", // default exchange
+			QueueImageResultsDLQ,
+			false, // mandatory
+			false, // immediate
+			amqp.Publishing{
+				ContentType:  "application/json",
+				DeliveryMode: amqp.Persistent,
+				MessageId:    delivery.MessageId,
+				Body:         delivery.Body,
+			},
+		)
+	}
+	defer func() {
+		c.deadLetter = nil
+	}()
 
 	deliveries, err := ch.ConsumeWithContext(
 		ctx,
@@ -162,6 +208,7 @@ func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) (
 			"delivery_tag", delivery.DeliveryTag,
 			"error", err,
 		)
+		c.deadLetterDelivery(ctx, delivery)
 		if nackErr := delivery.Nack(false, false); nackErr != nil {
 			c.logger.Error("nack invalid result failed", "error", nackErr)
 		}
@@ -177,11 +224,26 @@ func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) (
 			"status", result.Status,
 			"error", err,
 		)
+
+		c.transientAttempts[result.TaskID]++
+		if c.transientAttempts[result.TaskID] >= c.maxTransientAttempts {
+			delete(c.transientAttempts, result.TaskID)
+			c.logger.Error("dropping result after repeated transient failures",
+				"task_id", result.TaskID,
+				"attempts", c.maxTransientAttempts,
+			)
+			c.deadLetterDelivery(ctx, delivery)
+			if nackErr := delivery.Nack(false, false); nackErr != nil {
+				c.logger.Error("drop result failed", "task_id", result.TaskID, "error", nackErr)
+			}
+			return false, nil
+		}
 		if nackErr := delivery.Nack(false, true); nackErr != nil {
 			c.logger.Error("requeue result failed", "task_id", result.TaskID, "error", nackErr)
 		}
 		return false, fmt.Errorf("apply result %s: %w", result.TaskID, err)
 	}
+	delete(c.transientAttempts, result.TaskID)
 
 	if err := delivery.Ack(false); err != nil {
 		// The broker may redeliver; applying a result is idempotent.
@@ -189,6 +251,17 @@ func (c *Consumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) (
 		return false, nil
 	}
 	return true, nil
+}
+
+// deadLetterDelivery is best effort: if the DLQ is unavailable, the original
+// message is still nacked without requeue, which matches the old behaviour.
+func (c *Consumer) deadLetterDelivery(ctx context.Context, delivery amqp.Delivery) {
+	if c.deadLetter == nil {
+		return
+	}
+	if err := c.deadLetter(ctx, delivery); err != nil {
+		c.logger.Warn("dead-letter publish failed", "error", err)
+	}
 }
 
 func jitter(d time.Duration) time.Duration {

@@ -1,0 +1,1 @@
+export type Filter = 'grayscale'|'blur'|'invert';

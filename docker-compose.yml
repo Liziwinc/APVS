@@ -71,9 +71,30 @@ services:
       retries: 3
       start_period: 15s
 
-# Participants 2 and 3 add their services here once worker/Dockerfile and
-# frontend/Dockerfile exist. Both must mount the same `data` volume; the
-# worker mounts it as /data and uses the image_tasks/image_results queues.
+  # Frontend is built from ./frontend (participant 3). Its nginx serves the SPA
+  # on port 80 and proxies /api/ to the api service, so the browser talks to a
+  # single origin. No data volume here: the frontend never touches files.
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:80"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+# Participant 2 adds the worker service here once worker/Dockerfile exists. It
+# must mount the same `data` volume as /data and use the image_tasks and
+# image_results queues.
 
 volumes:
   data:

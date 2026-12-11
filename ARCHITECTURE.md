@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — APVS
 
-> **Статус:** Go API готов: все три HTTP-эндпоинта, SQLite, storage, RabbitMQ publisher/consumer, `Dockerfile`, `.env.example`, `docker-compose.yml`. Все замечания ревью уровня Critical/Major исправлены (см. `REVIEW.md` §5). Остаются сервисы `worker` и `frontend` — их Dockerfile и интеграция за участниками 2 и 3.
+> **Статус:** Go API готов: все три HTTP-эндпоинта, SQLite, storage, RabbitMQ publisher/consumer, `Dockerfile`, `.env.example`, `docker-compose.yml`. Все замечания ревью уровня Critical/Major исправлены (см. `REVIEW.md` §5). `frontend/` (участник 3) вендорен в репозиторий, собирается в compose и проверен end-to-end через браузер. Остаётся `worker/` (участник 2).
 >
 > **Последнее обновление:** 2026-12-06.
 
@@ -90,7 +90,7 @@ flowchart LR
 
 ### 3.5 CORS
 
-`corsMiddleware` добавляет `Access-Control-Allow-Origin` только для origin из `CORS_ALLOWED_ORIGINS` (по умолчанию `http://localhost:3000`), поддерживает `*` и отвечает `204` на preflight `OPTIONS` до роутера. Для не-wildcard списка выставляется `Vary: Origin`.
+`corsMiddleware` добавляет `Access-Control-Allow-Origin` только для origin из `CORS_ALLOWED_ORIGINS` (по умолчанию `http://localhost:3000`) и отвечает `204` на preflight `OPTIONS` до роутера. Wildcard `*` запрещён валидацией конфига, поэтому `Vary: Origin` выставляется всегда. В compose фронтенд ходит в API через свой nginx (`/api/` → `api:8080`), то есть same-origin, и CORS в этом сценарии не участвует.
 
 ## 4. Карта пакетов
 
@@ -106,7 +106,9 @@ flowchart LR
 | `internal/storage` | проверка JPEG/PNG, безопасные пути, атомарная запись в `/data` | stdlib | реализовано |
 | `migrations` | SQL-схема, embed | — | реализовано |
 | `Dockerfile` | multi-stage сборка статического бинарника, alpine-runtime, uid 10001, healthcheck | `go.mod` | реализовано |
-| `docker-compose.yml` | `rabbitmq` + `api`, healthcheck, общий том `data`, RabbitMQ config | `Dockerfile` | реализовано |
+| `docker-compose.yml` | `rabbitmq` + `api` + `frontend`, healthcheck, общий том `data`, RabbitMQ config | `Dockerfile`, `frontend/Dockerfile` | реализовано |
+| `frontend/Dockerfile` | multi-stage: Node собирает Vite-бандл, nginx отдаёт статику | `frontend/package-lock.json` | реализовано |
+| `frontend/nginx.conf` | SPA-fallback, порт 80, прокси `/api/` и `/healthz` на `api:8080` | — | реализовано |
 | `deploy/rabbitmq/rabbitmq.conf` | разрешает `guest/guest` с compose-сети (курсовой сценарий) | — | реализовано |
 | `.env.example` | документированные переменные API для compose и локального запуска | — | реализовано |
 
@@ -132,7 +134,8 @@ flowchart LR
 - Consumer переживает недоступность брокера: пересоздаёт соединение/канал, заново объявляет очереди и делает backoff с jitter.
 - API стартует даже без RabbitMQ: ошибка начального подключения логируется, консьюмер продолжает ретраить.
 - Конфиг валидируется при старте: неизвестный `LOG_LEVEL`, некорректный `SHUTDOWN_TIMEOUT`, неположительные лимиты, `MAX_BATCH_BYTES < MAX_UPLOAD_BYTES`, превышение потолков `MAX_UPLOAD_BYTES` (1 ГиБ), `MAX_FILES_PER_BATCH` (10000), `MAX_BATCH_BYTES` (8 ГиБ), `MAX_CONCURRENT_UPLOADS` (16), `RABBITMQ_RESULT_PREFETCH` (100), `CORS_ALLOWED_ORIGINS=*` или AMQP URL с чужим scheme не дают серверу запуститься. Ошибка разбора `RABBITMQ_URL` не печатает исходный URL с паролем. Относительные `DATA_DIR`/`DB_PATH` дают предупреждение в лог.
-- `docker compose up --build` поднимает RabbitMQ и API: RabbitMQ ждёт healthcheck, API — healthy-брокера и одноразовый `data-init`, который выставляет владельца тома `data`, только если он ещё не `10001`. Порты RabbitMQ и API опубликованы только на `127.0.0.1`, у API `stop_grace_period: 20s`.
+- `docker compose up --build` поднимает RabbitMQ, API и frontend: RabbitMQ ждёт healthcheck, API — healthy-брокера и одноразовый `data-init`, который выставляет владельца тома `data`, только если он ещё не `10001`; frontend ждёт healthy API. Порты RabbitMQ и API опубликованы только на `127.0.0.1`, у API `stop_grace_period: 20s`.
+- `frontend/` собирается отдельным образом: Node собирает Vite-бандл, nginx отдаёт SPA на 80 (наружу `127.0.0.1:3000`) с fallback на `index.html` и проксирует `/api/` и `/healthz` на `api:8080`. В прод-сборке `VITE_API_URL=/api`, поэтому браузер работает с одним origin, а MSW в бандл не попадает.
 - API-контейнер работает non-root (uid 10001), с read-only root filesystem, `tmpfs` для `/tmp`, без Linux capabilities и с `no-new-privileges`.
 - Healthcheck API задан только в compose (не в образе), чтобы не держать два расходящихся интервала. Образы закреплены по минорной версии, digest-пиннинг не используется.
 - Неизвестный путь и неверный метод отвечают `404`/`405` в JSON (`{"error": "..."}`), как и остальные ошибки.
@@ -250,11 +253,11 @@ docker compose config
 docker compose up --build
 ```
 
-Порты: API `8080`; RabbitMQ `5672` и management UI `15672` — только на `127.0.0.1`. `data-init` должен завершиться с кодом `0`, после чего стартует `api`. Данные лежат в named volume `apvs_data`; `docker compose down -v` удаляет их вместе с очередями.
+Порты: API `8080`, frontend `3000` (nginx слушает 80 внутри контейнера); RabbitMQ `5672` и management UI `15672` — только на `127.0.0.1`. `data-init` должен завершиться с кодом `0`, после чего стартует `api`. Данные лежат в named volume `apvs_data`; `docker compose down -v` удаляет их вместе с очередями.
 
 Если RabbitMQ поднялся раньше API, `depends_on: service_healthy` гарантирует, что API стартует после брокера. API всё равно умеет стартовать при недоступном брокере, поэтому healthcheck не блокирует его навсегда.
 
-После появления `worker/Dockerfile` и `frontend/Dockerfile` участники 2 и 3 добавляют сервисы в `docker-compose.yml`; worker монтирует тот же том `data` в `/data`, а масштабирование будет `docker compose up --build --scale worker=3`.
+После появления `worker/Dockerfile` участник 2 добавляет сервис в `docker-compose.yml`; worker монтирует тот же том `data` в `/data`, а масштабирование будет `docker compose up --build --scale worker=3`. Фронтенд уже собирается из `frontend/` и том не монтирует.
 
 ### Smoke в compose
 
@@ -275,4 +278,5 @@ curl -o /tmp/in.jpg "http://localhost:8080/api/images/input/<task_id>"
 - **2026-12-05** — этап 2: добавлены `internal/broker/rabbitmq` и `service.ResultApplier`; реализованы durable-очереди, publisher confirms, консьюмер результатов с ручным Ack/Nack, идемпотентное применение результатов, реконнект с backoff и integration-тесты за build-тегом.
 - **2026-12-05** — этап 3: добавлены `service.BatchService`, `service.TaskService`, HTTP handlers `upload/tasks/images`, CORS, `MarkFailed` в репозитории; реализованы потоковая загрузка с откатом, публикация пачки, список задач, отдача картинок с `Range` и end-to-end тесты поверх реальной SQLite и storage.
 - **2026-12-05** — этап 4: добавлены `Dockerfile`, `.dockerignore`, `.env.example`, `docker-compose.yml`, `deploy/rabbitmq/rabbitmq.conf` и `testdata/cat.jpg`; API собирается статически и работает non-root с read-only rootfs, RabbitMQ и API имеют healthcheck, том `data` общий, права выставляет `data-init`. `worker`/`frontend` подключаются участниками 2 и 3.
+- **2026-12-11** — `frontend/` вендорен в репозиторий и добавлен в compose: Vite-бандл собирается в Node-стадии, nginx отдаёт SPA на `127.0.0.1:3000` и проксирует `/api/` на `api:8080`. Проверено end-to-end: загрузка через UI, polling задач, применение результата, сравнение input/output; `docker compose config` и Go-проверки зелёные.
 - **2026-12-06** — исправлены Critical/Major из `REVIEW.md`: права `0644` и полный декод входных файлов, лимит 50 млн пикселей, таблица `schema_migrations`, publisher confirm вне мьютекса, dial без мьютекса, консьюмер без `time.Sleep` (backoff через переподписку), `filter` до `files`, суммарный лимит пачки, `503` с `batch_id`, сброс HTTP-дедлайнов для upload, семафор загрузок, `RABBITMQ_URL` без утечки пароля, порты RabbitMQ на loopback.

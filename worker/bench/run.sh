@@ -273,7 +273,8 @@ for (workers, threads), items in sorted(groups.items()):
     })
 
 with open(summary_csv, "w", newline="") as handle:
-    writer = csv.DictWriter(handle, fieldnames=list(summary[0].keys()))
+    writer = csv.DictWriter(handle, fieldnames=list(summary[0].keys()),
+                            lineterminator="\n")
     writer.writeheader()
     writer.writerows(summary)
 

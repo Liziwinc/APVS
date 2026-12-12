@@ -1,0 +1,32 @@
+worker benchmark started files=100 runs=3 filter=grayscale
+building worker image
+starting RabbitMQ, data-init and API
+generating 100 synthetic 1920x1080 JPEG images
+global warm-up upload (discarded)
+  global run=warmup  upload_ms=7499    processing_ms=13486   total_ms=20985   done=100 failed=0 avg_duration_ms=11.000
+=== config 1x1: workers=1, OMP_NUM_THREADS=1 ===
+  1x1    run=warmup  upload_ms=7408    processing_ms=12576   total_ms=19985   done=100 failed=0 avg_duration_ms=10.110
+  1x1    run=1       upload_ms=6466    processing_ms=12268   total_ms=18735   done=100 failed=0 avg_duration_ms=10.000
+  1x1    run=2       upload_ms=7148    processing_ms=12998   total_ms=20147   done=100 failed=0 avg_duration_ms=10.640
+  1x1    run=3       upload_ms=7092    processing_ms=11956   total_ms=19049   done=100 failed=0 avg_duration_ms=9.480
+=== config 1x4: workers=1, OMP_NUM_THREADS=4 ===
+  1x4    run=warmup  upload_ms=6742    processing_ms=15603   total_ms=22345   done=100 failed=0 avg_duration_ms=14.410
+  1x4    run=1       upload_ms=6186    processing_ms=14208   total_ms=20394   done=100 failed=0 avg_duration_ms=9.510
+  1x4    run=2       upload_ms=4678    processing_ms=7601    total_ms=12280   done=100 failed=0 avg_duration_ms=5.430
+  1x4    run=3       upload_ms=5883    processing_ms=12744   total_ms=18627   done=100 failed=0 avg_duration_ms=7.350
+=== config 3x4: workers=3, OMP_NUM_THREADS=4 ===
+  3x4    run=warmup  upload_ms=7276    processing_ms=3763    total_ms=11040   done=100 failed=0 avg_duration_ms=5.220
+  3x4    run=1       upload_ms=6791    processing_ms=3602    total_ms=10393   done=100 failed=0 avg_duration_ms=4.540
+  3x4    run=2       upload_ms=6232    processing_ms=3667    total_ms=9900    done=100 failed=0 avg_duration_ms=4.710
+  3x4    run=3       upload_ms=6389    processing_ms=3562    total_ms=9951    done=100 failed=0 avg_duration_ms=3.650
+summary:
+# Worker benchmark
+
+Medians over measured runs (warm-up excluded).
+
+| workers | OMP_NUM_THREADS | runs | median upload ms | median processing ms | median batch ms | median avg duration_ms | failed / total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 3 | 7092 | 12268 | 19049 | 10.0 | 0 / 300 |
+| 1 | 4 | 3 | 5883 | 12744 | 18627 | 7.35 | 0 / 300 |
+| 3 | 4 | 3 | 6389 | 3602 | 9951 | 4.54 | 0 / 300 |
+CSV: /tmp/opencode/APVS/worker/bench/results/20261212T135222Z/summary.csv

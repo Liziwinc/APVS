@@ -1,0 +1,38 @@
+# Compose override for the C++ worker (participant 2).
+#
+# The root docker-compose.yml is owned by participant 1 and is not edited by
+# this branch. Layer this file on top of it:
+#
+#   docker compose -f docker-compose.yml -f worker/compose.worker.yaml \
+#     up --build --scale worker=3
+#
+# Do not set `container_name` or `deploy.replicas`: `--scale` must stay usable.
+services:
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      data-init:
+        condition: service_completed_successfully
+    environment:
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
+      DATA_DIR: ${DATA_DIR:-/data}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-4}
+      LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
+      WORKER_JPEG_QUALITY: ${WORKER_JPEG_QUALITY:-90}
+      WORKER_CONSUME_TIMEOUT_MS: ${WORKER_CONSUME_TIMEOUT_MS:-1000}
+      WORKER_CONFIRM_TIMEOUT_MS: ${WORKER_CONFIRM_TIMEOUT_MS:-30000}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s

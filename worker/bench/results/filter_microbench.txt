@@ -1,0 +1,4 @@
+OMP_NUM_THREADS=1  6.436 ms/frame  checksum=84
+OMP_NUM_THREADS=2  3.055 ms/frame  checksum=84
+OMP_NUM_THREADS=4  3.000 ms/frame  checksum=84
+OMP_NUM_THREADS=8  7.224 ms/frame  checksum=84

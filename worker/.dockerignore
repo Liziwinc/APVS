@@ -1,0 +1,13 @@
+build/
+.cache/
+*.o
+*.a
+.git
+.gitignore
+.dockerignore
+Dockerfile
+README.md
+HANDOFF.md
+compose.worker.yaml
+env.fragment
+bench/results/

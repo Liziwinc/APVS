@@ -25,7 +25,7 @@
 В каталоге `/home/lavrovdev/apvs/handoff/` лежат:
 
 - `feat-cpp-worker.bundle` — вся ветка с историей;
-- `0001-*.patch` — тот же коммит в виде patch-файла;
+- `*.patch` — те же коммиты в виде patch-файлов (`git am`);
 - `worker-bench-*.tar.gz` — снимок `worker/bench/results/` (если нужен без git);
 - `HANDOFF.md`, `README.md` — копии документации.
 
@@ -51,7 +51,7 @@ git merge --ff-only FETCH_HEAD
 
 ```bash
 git checkout -b feat/cpp-worker main
-git am /path/to/0001-*.patch
+git am /path/to/*.patch
 ```
 
 ### Вариант В: обычный push (если есть доступ)
